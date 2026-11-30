@@ -1,4 +1,5 @@
 import contextlib
+import csv
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import unittest
 from unittest import mock
 
 from termwise import cli
+from termwise.lexicon import build_db
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TW = os.path.join(ROOT, "bin", "tw")
@@ -26,6 +28,11 @@ def lemmas(lines) -> list[str]:
     return [json.loads(l)["words"][0]["lemma"] for l in lines]
 
 
+# 结构完整、能通过 JSON 解析，但文本里有一个转义写成的半个代理对：UTF-8 编不出来。
+SURROGATE = json.dumps({"ts": 1764200009.5, "agent": "codex", "words": [
+    {"lemma": "omega", "translation": "half \ud800 pair", "starred": False}]}) + "\n"
+
+
 class HistoryFile(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -39,6 +46,13 @@ class HistoryFile(unittest.TestCase):
 
     def add(self, *words: str):
         self.write("".join(record(w) for w in words))
+
+    def tw(self, *args: str, stdin: str = ""):
+        """跑一个真实的 tw 进程，返回 (退出码, 显示的词, stdout, stderr)。"""
+        r = subprocess.run([TW, *args], input=stdin, capture_output=True, text=True,
+                           env=dict(os.environ, TW_DATA=self.dir, TW_CONFIG=os.path.join(self.dir, "none.toml")))
+        shown = [l.split()[0] for l in r.stdout.split("\n") if l and not l.startswith("──")]
+        return r.returncode, shown, r.stdout, r.stderr
 
 
 class HistoryTailTest(HistoryFile):
@@ -71,7 +85,7 @@ class HistoryTailTest(HistoryFile):
         self.assertEqual(self.poll(), ["bravo"])
 
     def test_last_record_without_trailing_newline_is_read(self):
-        # 手工编辑过的文件末行可能没有换行；之后 tw agent 追加的记录会直接接在后面。
+        # 手工编辑过的文件末行可能没有换行；别的程序追加的记录可能直接接在后面。
         self.write(record("alpha") + record("bravo").rstrip("\n"))
         self.assertEqual(self.poll(), ["alpha", "bravo"])
         self.add("gamma")
@@ -116,6 +130,67 @@ class HistoryTailTest(HistoryFile):
         self.write(record("bravo") + record("gamma") + record("delta"), mode="w")
         self.assertEqual(self.poll(), ["bravo", "gamma", "delta"])
 
+    def racy_poll(self, on_read) -> list[str]:
+        """poll() 一次；它第 n 次 read() 之前先调用 on_read(n)，模拟别的进程正好这时改了文件。"""
+        real_open = open
+
+        class Racy:
+            def __init__(self, f):
+                self.f, self.reads = f, 0
+
+            def read(self, *args):
+                self.reads += 1
+                on_read(self.reads)
+                return self.f.read(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+        with mock.patch.object(cli, "open", lambda *a, **kw: Racy(real_open(*a, **kw)), create=True):
+            return self.poll()
+
+    def test_rewrite_in_place_in_the_middle_of_a_poll(self):
+        # 一次 poll 里先核对文件开头、再读新内容。文件在这中间被原地改写时，
+        # 不能把从新文件中间读到的内容当成新增记录，也不能把新文件的开头记成已经读过。
+        new = ["omega", "sigma", "theta", "kappa"]  # 和改写前一样大，inode 也不变
+        for nth_read in (1, 2, 3):
+            with self.subTest(nth_read=nth_read):
+                self.write(record("alpha") + record("bravo") + record("gamma"), mode="w")
+                self.tail = cli._HistoryTail(self.path)
+                self.assertEqual(self.poll(), ["alpha", "bravo", "gamma"])
+                self.add("delta")  # 留一条没读的记录，这次 poll 的每一步才都会走到
+                fired = []
+
+                def rewrite(n):
+                    if n == nth_read:
+                        fired.append(n)
+                        self.write("".join(record(w) for w in new), mode="w")
+
+                self.assertEqual(self.racy_poll(rewrite), new)
+                self.assertEqual(fired, [nth_read])
+                self.assertEqual(self.poll(), [])
+
+    def test_file_rewritten_on_every_read_is_read_on_the_next_poll(self):
+        self.add("alpha", "bravo", "gamma")
+        self.assertEqual(self.poll(), ["alpha", "bravo", "gamma"])
+        written = []
+
+        def rewrite(n):
+            written.append(WORDS[n % len(WORDS)])  # 每次改写的第一条记录都和上一次不同
+            self.write(record(written[-1]) + record(written[-1]), mode="w")
+
+        # 一直读不到一份前后一致的内容：这一轮不交出记录，也不能卡在里面
+        self.assertEqual(self.racy_poll(rewrite), [])
+        self.assertGreater(len(written), 3)
+        self.assertEqual(self.poll(), [written[-1], written[-1]])
+        self.assertEqual(self.poll(), [])
+
 
 class HistoryCommandTest(HistoryFile):
     def run_history(self, *args: str):
@@ -142,6 +217,33 @@ class HistoryCommandTest(HistoryFile):
             {"lemma": "separator", "translation": "行\u2028分隔", "starred": False}]}, ensure_ascii=False) + "\n")
         self.assertEqual(self.run_history(), (0, ["alpha", "separator"], 0))
 
+    def test_n_counts_readable_records(self):
+        self.write(record("alpha") + "{not json\n" + record("bravo") + "{not json\n")
+        self.assertEqual(self.run_history("-n", "2"), (0, ["alpha", "bravo"], 1))
+
+    def test_records_glued_onto_one_line_are_all_shown(self):
+        # 末行没有换行时，旧版本的 tw agent 追加的记录和它接在同一行；重新打开时两条都要显示。
+        self.write(record("alpha") + record("bravo").rstrip("\n") + record("gamma"))
+        self.assertEqual(self.run_history(), (0, ["alpha", "bravo", "gamma"], 0))
+        self.assertEqual(self.run_history("-n", "2"), (0, ["bravo", "gamma"], 0))
+        self.assertEqual(self.run_history("-n", "1"), (0, ["gamma"], 0))
+
+    def test_append_starts_a_new_line_after_a_record_without_newline(self):
+        self.write(record("alpha") + record("bravo").rstrip("\n"))
+        with mock.patch.dict(os.environ, {"TW_DATA": self.dir}):
+            cli._append_history(json.loads(record("gamma")))
+            cli._append_history(json.loads(record("delta")))
+        with open(self.path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(text, "".join(record(w) for w in ("alpha", "bravo", "gamma", "delta")))
+
+    def test_append_creates_the_data_directory(self):
+        data = os.path.join(self.dir, "new", "data")
+        with mock.patch.dict(os.environ, {"TW_DATA": data}):
+            cli._append_history(json.loads(record("alpha")))
+        with open(os.path.join(data, "agent-words.jsonl"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), record("alpha"))
+
     def test_negative_n_is_an_argument_error(self):
         self.add("alpha", "bravo", "gamma")
         with self.assertRaises(SystemExit) as exit_, contextlib.redirect_stderr(io.StringIO()) as err:
@@ -153,7 +255,7 @@ class HistoryCommandTest(HistoryFile):
         self.assertEqual(self.run_history(), (0, [], 0))
 
     def test_unreadable_records_are_skipped_with_one_warning(self):
-        bad = ["{not json", "[]", '"text"', '{"ts": "yesterday", "agent": "codex", "words": []}',
+        bad = ["{not json", "[]", '"text"', "[" * 100_000, '{"ts": "yesterday", "agent": "codex", "words": []}',
                '{"ts": 1764200000.5, "agent": "codex"}',
                '{"ts": 1764200000.5, "agent": "codex", "words": [{"lemma": "half"}]}']
         self.add("alpha")
@@ -162,6 +264,33 @@ class HistoryCommandTest(HistoryFile):
             f.write(b"\xff\xfe not utf-8\n")
         self.add("bravo")
         self.assertEqual(self.run_history("-n", "50"), (0, ["alpha", "bravo"], 1))
+
+
+class HistoryProcessTest(HistoryFile):
+    """用真实的 tw 进程：stdout 是真的管道，写文件的是真的 tw agent。"""
+
+    def test_tw_agent_after_a_record_without_trailing_newline(self):
+        # 末行没有换行的文件上，tw agent 追加一条之后重新打开 tw history：三条都在，各占一行。
+        csv_path = os.path.join(self.dir, "ecdict.csv")
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["word", "phonetic", "translation", "bnc", "frq", "tag", "exchange"])
+            w.writerow(["ephemeral", "", "adj. 短暂", "99999", "99999", "", ""])
+        build_db(csv_path, os.path.join(self.dir, "ecdict.db"))
+        self.write(record("alpha") + record("bravo").rstrip("\n"))
+        self.assertEqual(self.tw("history", "--color", "never")[:2], (0, ["alpha", "bravo"]))
+        code, _, _, err = self.tw("agent", "-s", "local", "--name", "codex", stdin="an ephemeral thing")
+        self.assertEqual((code, err), (0, ""))
+        code, shown, _, err = self.tw("history", "--color", "never")
+        self.assertEqual((code, shown, err), (0, ["alpha", "bravo", "ephemeral"], ""))
+
+    def test_text_the_terminal_cannot_encode_is_shown_escaped(self):
+        self.add("alpha")
+        self.write(SURROGATE)
+        self.add("bravo")
+        code, shown, out, err = self.tw("history", "--color", "never")
+        self.assertEqual((code, shown, err), (0, ["alpha", "omega", "bravo"], ""))
+        self.assertIn("omega  half \\ud800 pair\n", out)
 
 
 class HistoryFollowTest(HistoryFile):
@@ -217,8 +346,8 @@ class HistoryFollowTest(HistoryFile):
         self.add("alpha")
         proc = self.follow()
         self.assertEqual(self.shown(proc, 1), ["alpha"])
-        self.write("{not json\n" + record("bravo"))
-        self.assertEqual(self.shown(proc, 1), ["bravo"])
+        self.write("{not json\n" + SURROGATE + record("bravo"))  # 解析不了的一条，输出时编不出来的一条
+        self.assertEqual(self.shown(proc, 2), ["omega", "bravo"])
 
 
 if __name__ == "__main__":
