@@ -61,9 +61,9 @@ class EcdictLexiconTest(unittest.TestCase):
                 self.assertTrue(self.is_hard(word))
 
     def test_prefixed_common_words_use_root_rank(self):
-        self.assertEqual(self.lex.lookup(["unused"])["unused"].rank, 87)
-        for word in ("unused", "invalid"):
+        for word, expected_rank in (("unused", 87), ("invalid", 2100)):
             with self.subTest(word=word):
+                self.assertEqual(self.lex.lookup([word])[word].rank, expected_rank)
                 self.assertFalse(self.is_hard(word))
 
     def test_all_annotates_every_occurrence_on_one_line(self):

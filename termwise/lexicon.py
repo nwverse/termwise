@@ -11,8 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional, Protocol
 
-# 去掉后词根仍成词、意思基本可推的前缀
+# 去掉后词根仍成词、意思基本可推的前缀。
 _PREFIXES = ("non", "un", "re", "dis", "mis", "in", "im")
+# 已核对释义的例外。仅凭拼写拆分会把 recurrent 借成 current，把 insure 借成 sure。
+_NON_COMPOSITIONAL = frozenset({
+    "disappoint", "indies", "infancy", "insure", "inversion",
+    "recite", "recollect", "recurrent", "revery",
+})
 
 # ECDICT exchange 字段里表示「本词的变形」的类型码：
 # p 过去式, d 过去分词, i 现在分词, 3 第三人称单数, s 复数, r 比较级, t 最高级
@@ -130,8 +135,8 @@ class EcdictLexicon:
         ).fetchone()
 
     def _derived_rank(self, word: str, rank: int) -> int:
-        # 自身带 gre 标签的词（untoward / remiss / reprove / disabuse）意思不能从
-        # 前缀 + 词根推出，不借词根词频，否则永远不会被标注
+        if word in _NON_COMPOSITIONAL:
+            return rank
         row = self._get(word)
         if row and "gre" in (row[4] or "").split():
             return rank
