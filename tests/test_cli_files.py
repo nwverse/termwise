@@ -24,8 +24,8 @@ class ListFileBoundaryTest(unittest.TestCase):
                     mock.patch.object(cli, "_collect", side_effect=lambda ann, text: seen.append(text) or []), \
                     mock.patch.object(cli, "_print_list", return_value=None):
                 cli.cmd_annotate(args)
-        self.assertEqual(len(seen), 1)
-        words = seen[0].split()
+        self.assertEqual(len(seen), 2)
+        words = " ".join(seen).split()
         self.assertIn("ephemeral", words)
         self.assertIn("serendipity", words)
         self.assertNotIn("ephemeralserendipity", words)

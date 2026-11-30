@@ -35,7 +35,8 @@ from .textproc import strip_ansi
 COMMANDS = {"annotate", "screen", "clip", "lookup", "agent", "history", "codex-hook", "auth",
             "config", "cache", "known", "star", "forget", "import-relingo", "build-db"}
 
-FENCE_RE = re.compile(r"^\s*(```|~~~).*?^\s*\1[^\n]*$", re.S | re.M)
+FENCE_OPEN_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+FENCE_CLOSE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})[ \t]*$")
 
 
 def _add_view_opts(p: argparse.ArgumentParser):
@@ -100,9 +101,35 @@ def _print_list(hits: list[A.Hit], color: bool, phonetic: bool):
             print(f"{star}{head}  {ph}{e.translation}")
 
 
+def _fence_line(line: str, fence: tuple[str, int] | None) -> tuple[bool, tuple[str, int] | None]:
+    """Return whether this line belongs to a fence and the fence state after it."""
+    line = line.rstrip("\r")
+    if fence is None:
+        m = FENCE_OPEN_RE.match(line)
+        if m is None:
+            return False, None
+        indent, mark, rest = m.groups()
+        if mark[0] == "`" and "`" in rest:
+            return False, None
+        return True, (mark, len(indent.expandtabs(4)))
+    mark, open_indent = fence
+    m = FENCE_CLOSE_RE.match(line)
+    if m:
+        indent, close = m.groups()
+        # List-contained fences may be indented. A deeper run can be part of their code.
+        if len(indent.expandtabs(4)) <= max(3, open_indent) and close[0] == mark[0] and len(close) >= len(mark):
+            return True, None
+    return True, fence
+
+
 def _collect(ann: A.Annotator, text: str) -> list[A.Hit]:
     ann.once = True
-    lines = [strip_ansi(l) for l in text.splitlines()]
+    lines = []
+    fence = None
+    for raw in text.splitlines():
+        plain = strip_ansi(raw)
+        is_code, fence = _fence_line(plain, fence)
+        lines.append(" " * len(plain) if is_code else plain)
     ann.prefetch(lines)
     return [h for l in lines for h in ann.hits(l)]
 
@@ -172,10 +199,14 @@ def cmd_annotate(args):
     color = _color(args)
     files = args.files or ["-"]
     if args.list:
-        return _print_list(_collect(ann, _read_all(files)), color, args.phonetic)
+        hits = []
+        for f in files:
+            hits.extend(_collect(ann, _read_all([f])))
+        return _print_list(hits, color, args.phonetic)
     sys.stdout.reconfigure(line_buffering=True, errors="surrogateescape")
     dangling = False  # 上一次输出是否停在行中（原行末尾无换行且没有注脚）
     for f in files:
+        fence = None  # 流式输入里仍打开的围栏，跨 batch 保留（#8）；文件之间是独立文档
         if dangling:  # 前一个文件末行无换行时补一个，免得和下一个文件首行粘连
             sys.stdout.write("\n")
             dangling = False
@@ -183,9 +214,15 @@ def cmd_annotate(args):
               else open(f, encoding="utf-8", errors="surrogateescape", newline="")) as stream:
             for batch in _batches(stream):
                 bodies = [raw.rstrip("\n") for raw in batch]
-                ann.prefetch([strip_ansi(b) for b in bodies])
-                for raw, body in zip(batch, bodies):
-                    hits = ann.hits(strip_ansi(body))
+                plains = [strip_ansi(b) for b in bodies]
+                code = []
+                for plain in plains:
+                    is_code, fence = _fence_line(plain, fence)
+                    code.append(is_code)
+                # 围栏行与块内行原样透传、不加注脚；预取也用等长空白，免得把代码里的词发给 Relingo。
+                ann.prefetch([p if not c else " " * len(p) for p, c in zip(plains, code)])
+                for raw, body, plain, is_code in zip(batch, bodies, plains, code):
+                    hits = [] if is_code else ann.hits(plain)
                     if args.json:
                         for h in hits:
                             print(A.hit_json(h))
@@ -237,8 +274,7 @@ def history_path() -> str:
 
 def agent_words(text: str, agent: str, args) -> list[dict]:
     """去掉 fenced 代码块后取生词，并把结果追加到历史文件。"""
-    prose = FENCE_RE.sub("", text)
-    hits = _collect(_annotator(args), prose)
+    hits = _collect(_annotator(args), text)
     words = [json.loads(A.hit_json(h)) for h in hits]
     if words:
         os.makedirs(data_dir(), exist_ok=True)
