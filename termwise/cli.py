@@ -215,14 +215,32 @@ def cmd_lookup(args):
         e = local.lookup([n]).get(n) if local else None
         is_remote = not isinstance(ann.lex, EcdictLexicon)
         remote = ann.lex.lookup([n]).get(n) if is_remote else None
-        if not e and not remote:
-            print(f"{w}: 未收录")
+        negative = bool(getattr(ann.lex, "was_negative", lambda _: False)(n)) if is_remote else False
+        unknown = bool(getattr(ann.lex, "was_unknown", lambda _: False)(n)) if is_remote else False
+        if not e and not remote and not negative:
+            if unknown:
+                print(f"{w}  Relingo：状态未知（本次请求失败）")
+            else:
+                print(f"{w}: 未收录")
             continue
         base = remote or e
+        if base is None:
+            print(f"{w}  Relingo：不是生词（低于级别或已掌握）")
+            continue
         state = "★生词本" if store.is_star(n, base.word) else "已掌握" if store.is_known(n, base.word) else ""
         if is_remote:
-            src = (f"Relingo：{'★' if remote.starred else ''}生词 {remote.translation}" if remote and remote.hard
-                   else "Relingo：不是生词（低于级别或已掌握）")
+            if negative and remote is None:
+                src = "Relingo：不是生词（低于级别或已掌握）"
+            elif remote is None:
+                src = "Relingo：状态未知（没有返回判定）"
+            elif remote.source != "relingo":
+                # 本地兜底来自请求失败（hard=None），术语补充来自 Relingo 的成功负判定（hard=True）。
+                src = ("Relingo：状态未知（本次请求失败，已用本地词库）" if remote.hard is None
+                       else "Relingo：未收录（本地术语补充）")
+            elif remote.hard:
+                src = f"Relingo：{'★' if remote.starred else ''}生词 {remote.translation}"
+            else:
+                src = "Relingo：不是生词（低于级别或已掌握）"
             print(f"{base.word} /{base.phonetic}/  {src} {state}".rstrip())
         if e:
             rank = e.rank or "未收录"

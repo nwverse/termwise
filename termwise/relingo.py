@@ -321,6 +321,8 @@ class RelingoLexicon:
             self._account_key = row[0] if row else None
         self._account_key_ready = bool(self._account_key)
         self.mem: dict[str, Optional[Entry]] = {}
+        self._negative: set[str] = set()
+        self._unknown: set[str] = set()
         self.warned: set[str] = set()
         self.stats = {"requests": 0, "cached": 0, "fallback": 0}
 
@@ -370,21 +372,35 @@ class RelingoLexicon:
                             rows[w] = item
             for w, item in rows.items():
                 self.mem[w] = self._entry(w, json.loads(item) if item else None)
+                self._unknown.discard(w)
+                if item is None:
+                    self._negative.add(w)
+                else:
+                    self._negative.discard(w)
                 self.stats["cached"] += 1
             todo = [w for w in todo if w not in self.mem]
         # 2) 只把本地词典认识的词发给服务端；其余词不发，视为非生词
         send = self._sendable(todo)
         for w in set(todo) - set(send):
             self.mem[w] = None
+            self._negative.discard(w)
         # 3) 请求服务端
         if send:
             self._fetch(send)
-        jargon = self._local_jargon([w for w in words if self.mem.get(w) is None])
+        jargon = self._local_jargon([w for w in words if w in self._negative])
         for w in words:
-            e = self.mem.get(w) or jargon.get(w)
+            e = jargon.get(w) or self.mem.get(w)
             if e:
                 out[w] = e
         return out
+
+    def was_negative(self, word: str) -> bool:
+        """Whether the most recent lookup got a successful server-side negative."""
+        return word in self._negative
+
+    def was_unknown(self, word: str) -> bool:
+        """Whether the most recent lookup failed before Relingo could decide."""
+        return word in self._unknown
 
     def _local_jargon(self, words: list[str]) -> dict[str, Entry]:
         """Relingo 不收录的计算机术语（如 idempotent）：本地无词频、无考试标签、只有 [计] 义项。
@@ -464,6 +480,11 @@ class RelingoLexicon:
             for w in chunk:
                 it = items.get(w)
                 self.mem[w] = self._entry(w, it)
+                self._unknown.discard(w)
+                if it is None:
+                    self._negative.add(w)
+                else:
+                    self._negative.discard(w)
                 if cache_level:
                     rows.append((cache_level, w, json.dumps(it, ensure_ascii=False) if it else None, now))
             if rows:
@@ -476,6 +497,8 @@ class RelingoLexicon:
         local = self.fallback.lookup(words) if self.fallback else {}
         for w in words:
             self.mem[w] = local.get(w)  # 只放内存，不写缓存
+            self._negative.discard(w)
+            self._unknown.add(w)
 
     def user_info(self) -> dict:
         return self.client.call("getUserInfo", {})
