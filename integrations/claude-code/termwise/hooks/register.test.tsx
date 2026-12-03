@@ -229,3 +229,67 @@ test('/termwise star|known take words, or ask for them in the dialog', async ($,
   expect(asked[0]).toContain('word book')
   expect(calls.at(-1)).toEqual(['/usr/bin/env', 'tw', 'star', 'ephemeral'])
 })
+
+test('paths, flags and snake_case are drawn unchanged; plain prose still gets （释义）', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.env(on, { HOME: '/Users/me', PATH: '/usr/bin' })
+  const words = {
+    words: [
+      { word: 'mitigate', lemma: 'mitigate', phonetic: '', translation: 'vt. & vi. 缓解，减轻', starred: false },
+      { word: 'ephemeral', lemma: 'ephemeral', phonetic: '', translation: 'adj. 短命，短暂', starred: false },
+      { word: 'idempotent', lemma: 'idempotent', phonetic: '', translation: '[计] 幂等', starred: false },
+    ],
+  }
+  on('process.run', () => ({ value: { ...RAN, stdout: JSON.stringify(words) } }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  const drawn: string[] = []
+  on('ui.render', { component: 'AssistantMessage' }, ($$, e) => {
+    drawn.push(e.props.text)
+    const { Text } = $$.ui.resolve(e)
+    return <Text>{e.props.text}</Text>
+  })
+
+  const code = 'Edit src/mitigate/handler.ts or ./mitigate.py, pass --ephemeral and set idempotent_key.'
+  const prose = ' We mitigate it; ephemeral and idempotent writes.'
+  await $.turn.complete({ answer: code + prose, reason: 'answer', turnId: 't1', durationMs: 1, isAborted: false })
+  await clock.advance(10)
+
+  const m = await $.ui.mount({ plugin: 'termwise', component: 'AssistantMessage', props: { text: code + prose, isFirstOfReply: true }, surface: 'terminal' })
+  await m.unmount()
+  // "vt. & vi. 缓解" loses every part-of-speech tag, not just the first.
+  expect(drawn.at(-1)).toBe(`${code} We mitigate（缓解） it; ephemeral（短命） and idempotent（幂等） writes.`)
+
+  const glued = 'mitigate_now ephemeral2 x-mitigate.'
+  const g = await $.ui.mount({ plugin: 'termwise', component: 'AssistantMessage', props: { text: glued, isFirstOfReply: true }, surface: 'terminal' })
+  await g.unmount()
+  expect(drawn.at(-1)).toBe(glued)
+})
+
+test('a possessive gets its stem glossed, with a straight or a curly apostrophe', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.env(on, { HOME: '/Users/me', PATH: '/usr/bin' })
+  // tw agent lists the stem of a possessive ("heuristic's" → heuristic), so
+  // the inline gloss has to find it under the stem too.
+  const words = {
+    words: [
+      { word: 'heuristic', lemma: 'heuristic', phonetic: '', translation: 'n. 启发法', starred: false },
+      { word: 'ephemeral', lemma: 'ephemeral', phonetic: '', translation: 'adj. 短命，短暂', starred: false },
+    ],
+  }
+  on('process.run', () => ({ value: { ...RAN, stdout: JSON.stringify(words) } }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  const drawn: string[] = []
+  on('ui.render', { component: 'AssistantMessage' }, ($$, e) => {
+    drawn.push(e.props.text)
+    const { Text } = $$.ui.resolve(e)
+    return <Text>{e.props.text}</Text>
+  })
+
+  const text = "The heuristic's cost, the ephemeral’s scope; heuristic again."
+  await $.turn.complete({ answer: text, reason: 'answer', turnId: 't1', durationMs: 1, isAborted: false })
+  await clock.advance(10)
+
+  const m = await $.ui.mount({ plugin: 'termwise', component: 'AssistantMessage', props: { text, isFirstOfReply: true }, surface: 'terminal' })
+  await m.unmount()
+  expect(drawn.at(-1)).toBe("The heuristic（启发法）'s cost, the ephemeral（短命）’s scope; heuristic again.")
+})

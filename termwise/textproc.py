@@ -25,7 +25,7 @@ SKIP_RE = re.compile(
     | \$\{?\w+\}?                            # 变量 $HOME ${FOO}
     | `[^`]*`                                # 行内代码
     | (?<!\w)'[^'\s]{1,40}'                 # 单引号包住的数据 'abc'
-    | \b\w+'(?:t|s|ll|re|ve|d|m)\b           # 缩写 isn't I'll
+    | (?<=\w)(?:n't|'(?:t|s|ll|re|ve|d|m))\b # 缩写只掩后缀：heuristic's → heuristic，don't → do
     """,
     re.VERBOSE,
 )
@@ -53,7 +53,8 @@ def _mask(text: str) -> str:
 
 def extract_words(text: str, min_len: int = 3) -> list[Word]:
     """从一行（已去 ANSI）文本里取出待查的英文词，含拆分后的标识符子词。"""
-    masked = _mask(text)
+    # 弯引号 ’ 归一为 '（等长替换，偏移不变），让 don’t、heuristic’s 与直引号走同一套规则
+    masked = _mask(text.replace("\u2019", "'"))
     out: list[Word] = []
     for m in TOKEN_RE.finditer(masked):
         tok = m.group().strip("'-")
@@ -66,7 +67,7 @@ def extract_words(text: str, min_len: int = 3) -> list[Word]:
             if tok.isupper() and len(tok) <= 5:
                 continue
             if len(tok) >= min_len:
-                out.append(Word(tok, tok.lower(), base, base + len(tok)))
+                out.append(Word(text[base:base + len(tok)], tok.lower(), base, base + len(tok)))
             continue
         for pm in re.finditer(r"[A-Za-z]+", tok):
             for sub in CAMEL_RE.finditer(pm.group()):
@@ -74,5 +75,5 @@ def extract_words(text: str, min_len: int = 3) -> list[Word]:
                 if len(s) < min_len or (s.isupper() and len(s) <= 5):
                     continue
                 st = base + pm.start() + sub.start()
-                out.append(Word(s, s.lower(), st, st + len(s)))
+                out.append(Word(text[st:st + len(s)], s.lower(), st, st + len(s)))
     return out

@@ -32,7 +32,7 @@
 
 ![Claude Code mod：/termwise star 选词弹窗，以及 known / star 同步到 Relingo 后的面板](docs/images/claude-code-interaction.png)
 
-- **行内括号释义**：回复正文里的生词第一次出现时，后面自动加上简短的中文释义，例如 `idempotent（幂等）`、`ephemeral（短暂）`。代码块、行内代码、URL 和 200+ 开发者高频词（`devwords`）都会跳过。这只改变显示效果，保存下来的对话历史和模型读到的上下文都不变。
+- **行内括号释义**：回复正文里的生词第一次出现时，后面自动加上简短的中文释义，例如 `idempotent（幂等）`、`ephemeral（短暂）`。代码块、行内代码、URL、路径、文件名、命令行 flag、`snake_case` 标识符和 200+ 开发者高频词（`devwords`）都会跳过。这只改变显示效果，保存下来的对话历史和模型读到的上下文都不变。
 - **提示栏生词条（`AbovePrompt`）**：输入框上方一行列出最新一条回复的生词。点 `+` 加入生词本，点 `-` 标为已掌握，点 `x` 隐藏这一行。
 - **「生词」侧边面板（`Pane`）**：宽终端下停靠在右侧，按对话轮次倒序列出每条回复的生词、音标和中文释义，★ 表示生词本里的词。点 `✓` 立即标为已掌握，以后不再标注。
 - **`/termwise` 斜杠命令与选词弹窗（`AskUserQuestion`）**：`/termwise star`、`/termwise known` 不带参数时弹出多选框，列出最近一条回复的生词；选中的词写入本地词库，登录后同步到 Relingo 云端生词本。
@@ -187,12 +187,13 @@ tw auth logout
 
 ```sh
 cargo build 2>&1 | tw -p                 # 逐行透传，有生词的行下方加 ↳ 音标与释义
-tw --list < README.md                    # 只列出去重后的生词表
+                                         # 没换行的提示（如 [y/N] ）和 \r 进度条立即透传，换行后再补注脚
+tw --list < README.md                    # 只列出去重后的生词表（跳过 ``` / ~~~ 代码块）
 tw --json < notes.md                     # 每个生词输出一行 JSON，方便其他工具集成
 tw -l advanced < notes.txt               # 难度：basic | intermediate | advanced | expert（或数字阈值）
 tw -s local < notes.txt                  # 只用本地词库，不联网（默认 relingo）
 tw -a < notes.txt                        # 同一个词每次出现都标注（默认只标首次）
-tw clip                                  # 分析剪贴板文本
+tw clip                                  # 分析剪贴板文本（同样跳过代码块，tw screen 亦然）
 tw lookup idempotent ephemeral           # 同时显示 Relingo 判定、本地释义、词频与考试标签
 tw star ephemeral                        # 加入生词本（总是标注），登录后同步到 Relingo
 tw known mitigate                        # 标为已掌握（不再标注），登录后同步到 Relingo
@@ -221,7 +222,7 @@ min_interval_seconds = 2.0    # 两次请求之间的最短间隔（跨进程）
 only_dictionary_words = true  # 只发送本地词典里存在的词
 ```
 
-`[relingo]` 下还可以设置 `timeout_seconds`、`max_words_per_request`、`local_jargon` 等，完整默认值见 `termwise/config.py`。
+`[relingo]` 下还可以设置 `timeout_seconds`（限频排队等待超过它时不再等，直接回退本地词库）、`max_words_per_request`、`local_jargon` 等，完整默认值见 `termwise/config.py`。
 
 环境变量（优先级：命令行参数 > 环境变量 > 配置文件）：
 

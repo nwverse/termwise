@@ -197,8 +197,9 @@ class Client:
         self.db.executemany("INSERT OR REPLACE INTO state VALUES (?,?)", list(kv.items()))
         self.db.commit()
 
-    def _reserve_request(self) -> float:
-        """原子预留下一次请求的开始时间，提交后再在锁外等待。"""
+    def _reserve_request(self, max_wait: Optional[float] = None) -> Optional[float]:
+        """原子预留下一次请求的开始时间，提交后再在锁外等待。
+        需要排队超过 max_wait 秒时不预留槽位，返回 None。"""
         self.db.execute("BEGIN IMMEDIATE")
         try:
             now = time.time()
@@ -210,6 +211,9 @@ class Client:
                 next_request_at = now
             else:
                 next_request_at = max(now, last_request_at + interval)
+            if max_wait is not None and next_request_at - now > max_wait:
+                self.db.commit()
+                return None
             self.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)",
                             ("last_request_at", next_request_at))
             self.db.commit()
@@ -226,7 +230,11 @@ class Client:
 
     def call(self, fn: str, body: dict) -> dict:
         # 限频：先在短事务中跨进程预留槽位，再在锁外等待，等待而不是丢弃
-        next_request_at = self._reserve_request()
+        # 排队时间超过请求超时就不等了：抛 transient 错误，让调用方回退本地词库，
+        # 不卡住终端输出（也不触发退避，服务端并没有失败）
+        next_request_at = self._reserve_request(float(self.cfg["timeout_seconds"]))
+        if next_request_at is None:
+            raise RelingoError("请求排队超过超时时间，本次跳过", transient=True)
         wait = next_request_at - time.time()
         if wait > 0:
             time.sleep(wait)
