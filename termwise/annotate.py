@@ -103,10 +103,15 @@ def render_line(raw: str, hits: list[Hit], color: bool, phonetic: bool) -> str:
     line = raw
     if color and "\x1b" not in raw:
         line = _underline(raw, hits)
+    return f"{line}\n{render_notes(hits, color, phonetic)}"
+
+
+def render_notes(hits: list[Hit], color: bool, phonetic: bool) -> str:
+    """注脚行（不含换行）。"""
     sep = f"{DIM} · {RESET}" if color else " · "
     notes = sep.join(note(h, color, phonetic) for h in hits)
     arrow = f"{DIM}  ↳ {RESET}" if color else "  ↳ "
-    return f"{line}\n{arrow}{notes}"
+    return f"{arrow}{notes}"
 
 
 def display_width(s: str) -> int:

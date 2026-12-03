@@ -240,6 +240,53 @@ class RelingoTest(unittest.TestCase):
         urlopen.assert_called_once()
         self.assertEqual(db.execute("SELECT value FROM state WHERE key='last_request_at'").fetchone()[0], now)
 
+    def test_queue_longer_than_timeout_raises_without_sleeping(self):
+        # T6：限频排队时间超过 timeout_seconds 时不 sleep，抛 transient 错误，也不占用槽位
+        now = 1000.0
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = sqlite3.connect(os.path.join(tmp.name, "relingo-cache.db"))
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE state (key TEXT PRIMARY KEY, value REAL)")
+        db.execute("INSERT INTO state VALUES (?,?)", ("last_request_at", now))
+        db.commit()
+        client = relingo.Client(dict(CFG, min_interval_seconds=5, timeout_seconds=1), db, None)
+        fake_clock = mock.Mock()
+        fake_clock.time.return_value = now
+
+        with mock.patch.object(relingo, "time", fake_clock), \
+                mock.patch.object(relingo.urllib.request, "urlopen") as urlopen:
+            with self.assertRaises(RelingoError) as ctx:
+                client.call("parseContent3", {"words": []})
+
+        self.assertTrue(ctx.exception.transient)
+        fake_clock.sleep.assert_not_called()
+        urlopen.assert_not_called()
+        self.assertEqual(db.execute("SELECT value FROM state WHERE key='last_request_at'").fetchone()[0], now)
+        self.assertIsNone(db.execute("SELECT value FROM state WHERE key='down_until'").fetchone())
+
+    def test_queue_timeout_falls_back_to_local_dictionary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "ecdict.csv")
+            with open(csv_path, "w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["word", "phonetic", "translation", "bnc", "frq", "tag", "exchange"])
+                w.writerow(["ephemeral", "", "adj. 短暂", "99999", "99999", "", ""])
+            build_db(csv_path, os.path.join(tmp, "ecdict.db"))
+            local = EcdictLexicon(os.path.join(tmp, "ecdict.db"))
+            lex = RelingoLexicon(dict(CFG, min_interval_seconds=60, timeout_seconds=1),
+                                 "relingo-Intermediate", tmp, local, None)
+            lex.client._set_state(last_request_at=time.time())
+            with mock.patch.object(relingo.time, "sleep") as sleep, \
+                    mock.patch.object(relingo.urllib.request, "urlopen") as urlopen, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                got = lex.lookup(["ephemeral"])
+            sleep.assert_not_called()
+            urlopen.assert_not_called()
+            self.assertEqual(got["ephemeral"].translation, "adj. 短暂")
+            lex.db.close()
+            local.db.close()
+
     def test_sync_mark_uses_the_extension_calls(self):
         books = [{"_id": "s1", "id": "default", "lang": "en", "type": "strange"},
                  {"id": "relingo-GRE", "lang": "en", "type": "builtin"},

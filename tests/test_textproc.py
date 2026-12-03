@@ -27,6 +27,24 @@ class TextprocTest(unittest.TestCase):
         for w in extract_words(s):
             self.assertEqual(s[w.start:w.end].lower(), w.norm)
 
+    def test_contraction_masks_only_the_suffix(self):
+        # T5：缩写只掩后缀，词干照常抽取；弯引号与直引号一致
+        self.assertEqual(norms("heuristic's value"), ["heuristic", "value"])
+        self.assertEqual(norms("heuristic\u2019s value"), ["heuristic", "value"])
+        self.assertEqual(norms("they've she'd shouldn't"), ["they", "she", "should"])
+
+    def test_negation_does_not_leave_fragments(self):
+        # don't / don’t 不能产出 don；isn't 只剩 is（短于 3 被丢弃）
+        for s in ("don't", "don\u2019t", "isn't", "can\u2019t"):
+            with self.subTest(s=s):
+                self.assertEqual(norms(s), [])
+
+    def test_name_with_apostrophe_stays_one_word(self):
+        words = extract_words("ask O\u2019Reilly's editor")
+        self.assertEqual([w.norm for w in words], ["ask", "o'reilly", "editor"])
+        # Word.text 保留原文（弯引号不被改写），偏移仍指向原文
+        self.assertEqual(words[1].text, "O\u2019Reilly")
+
 
 if __name__ == "__main__":
     unittest.main()

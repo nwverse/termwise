@@ -26,15 +26,37 @@ const isInlineHidden = atom(
 )
 
 // Short gloss for inline use: the first sense after the part-of-speech or
-// field tag ("adj. 细致，一丝不苟" → "细致", "[计] 幂等" → "幂等").
+// field tags ("adj. 细致，一丝不苟" → "细致", "[计] 幂等" → "幂等",
+// "vt. & vi. 缓解" → "缓解").
 function gloss(translation: string): string {
-  const s = translation.replace(/^\s*(\[[^\]]*\]|[a-z]+\.)\s*/i, '')
+  const s = translation.replace(/^\s*(?:(?:\[[^\]]*\]|[a-z]+\.|&)\s*)+/i, '')
   return (s.split(/[，,；;]/)[0] ?? '').trim()
 }
 
-// Markdown spans never annotated: fenced and inline code, link targets, URLs.
-const SKIP = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\]\([^)]*\)|https?:\/\/\S+/g
-const WORD = /[A-Za-z][A-Za-z'-]*[A-Za-z]/g
+// Spans never annotated: fenced and inline code, link targets, URLs, and the
+// code noise textproc.SKIP_RE skips in tw (paths, file names, flags,
+// snake_case), so `src/mitigate/handler.ts`, `--ephemeral` and
+// `idempotent_key` are drawn unchanged.
+const SKIP = new RegExp(
+  [
+    /```[\s\S]*?(?:```|$)/, // fenced code
+    /`[^`\n]*`/, // inline code
+    /\]\([^)]*\)/, // link target
+    /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+/, // URL
+    /[\w.+-]+@[\w-]+\.[\w.-]+/, // e-mail
+    /(?:~|\.{1,2})?\/[\w.@~/-]+/, // path /a/b ./x ~/y
+    /[\w.-]+(?:\/[\w.@-]+)+/, // relative path src/foo.ts
+    /\b[\w-]+\.[a-z]{1,4}\b/, // file name foo.py
+    /(?<![\w-])--?[a-zA-Z][\w-]*/, // command-line flag
+    /\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b/, // snake_case
+  ].map(r => r.source).join('|'),
+  'g',
+)
+// A whole word only: not glued to identifier or path characters.
+const WORD = /(?<![\w/@$-])(?<!\w\.)[A-Za-z][A-Za-z'-]*[A-Za-z](?![\w/@-]|\.\w)/g
+// Contraction suffix, as termwise's textproc masks it: "heuristic's" is
+// looked up (and glossed) as "heuristic", "don't" as "do".
+const CONTRACTION = /(?:n't|'(?:t|s|ll|re|ve|d|m))$/i
 
 // Like the Relingo extension: "meticulous" → "meticulous（细致）", first
 // occurrence of each word only, prose only.
@@ -43,11 +65,16 @@ export function annotate(text: string, dict: Map<string, string>): string {
   const seen = new Set<string>()
   const mark = (prose: string) =>
     prose.replace(WORD, w => {
-      const key = w.toLowerCase()
+      let stem = w
+      if (!dict.has(w.toLowerCase())) {
+        const c = CONTRACTION.exec(w)
+        if (c) stem = w.slice(0, c.index)
+      }
+      const key = stem.toLowerCase()
       const g = dict.get(key)
       if (!g || seen.has(key)) return w
       seen.add(key)
-      return `${w}（${g}）`
+      return `${stem}（${g}）${w.slice(stem.length)}`
     })
   let out = ''
   let last = 0

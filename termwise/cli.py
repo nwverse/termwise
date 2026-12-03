@@ -100,6 +100,11 @@ def _print_list(hits: list[A.Hit], color: bool, phonetic: bool):
             print(f"{star}{head}  {ph}{e.translation}")
 
 
+def _prose(text: str) -> str:
+    """去掉 fenced 代码块（``` / ~~~ 成对闭合的才去；未闭合的围栏不动，正文照常抽词）。"""
+    return FENCE_RE.sub("", text)
+
+
 def _collect(ann: A.Annotator, text: str) -> list[A.Hit]:
     ann.once = True
     lines = [strip_ansi(l) for l in text.splitlines()]
@@ -108,12 +113,38 @@ def _collect(ann: A.Annotator, text: str) -> list[A.Hit]:
 
 
 def _list_text(text: str, args):
-    _print_list(_collect(_annotator(args), text), _color(args), args.phonetic)
+    _print_list(_collect(_annotator(args), _prose(text)), _color(args), args.phonetic)
+
+
+class _Partial(str):
+    """stdin 上还没等到换行的一段（提示符、\r 进度条）。先原样写出，行补齐时再抽词注释。"""
+
+
+MAX_PENDING = 4096  # 未完成行用于抽词的前缀最多保留这么多字符
+
+
+def _visible_start(text: str) -> int:
+    """最后一个 \r 之后才是终端上留下的内容，之前的已被覆盖；返回它的起点。
+    末尾的 \r 不算（可能是 \r\n 的一半，或 CRLF 行去掉 \n 后剩下的）。"""
+    return text.rfind("\r", 0, len(text) - 1) + 1
+
+
+def _pending_tail(text: str) -> str:
+    """未完成行里留作抽词的部分：\r 之前的内容已被终端覆盖，丢掉（末尾的 \r 可能是 \r\n 的一半，保留）；
+    过长时只留末尾，并从空白处截断，免得留下半个词。"""
+    text = text[_visible_start(text):]
+    if len(text) > MAX_PENDING:
+        text = text[-MAX_PENDING:]
+        cut = re.search(r"\s", text)
+        text = text[cut.end():] if cut else ""
+    return text
 
 
 def _batches(stream, idle: float = 0.15, max_wait: float = 1.0, max_lines: int = 200):
     """把输入切成小批：攒到停顿 idle 秒、或最多 max_wait 秒 / max_lines 行就交出一批。
-    这样 Relingo 模式下一批只发一次请求，同时 tail -f 之类的流仍然接近实时。"""
+    这样 Relingo 模式下一批只发一次请求，同时 tail -f 之类的流仍然接近实时。
+    stdin 上没有换行的一段（`[y/N] ` 提示、\r 进度条）在停顿时、或最多 max_wait 秒后
+    作为 _Partial 交出，不会一直攒在缓冲里。"""
     if stream is not sys.stdin:
         batch = []
         for raw in iter(stream.readline, ""):
@@ -124,22 +155,36 @@ def _batches(stream, idle: float = 0.15, max_wait: float = 1.0, max_lines: int =
         if batch:
             yield batch
         return
-    fd, buf, batch, first = stream.fileno(), b"", [], None
+    fd, buf, batch, first, partial_at = stream.fileno(), b"", [], None, 0.0
     while True:
-        timeout = None if not batch else max(0.0, min(idle, first + max_wait - time.time()))
+        if batch:
+            timeout = max(0.0, min(idle, first + max_wait - time.time()))
+        elif buf:  # 只剩未完成行：同样按停顿 / max_wait 交出
+            timeout = max(0.0, min(idle, partial_at + max_wait - time.time()))
+        else:
+            timeout = None
         ready, _, _ = select.select([fd], [], [], timeout)
+        partial_due = False
         if ready:
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
+            had_partial = bool(buf)
             buf += chunk
             *lines, buf = buf.split(b"\n")
+            if lines or not had_partial:
+                partial_at = time.time()
             for l in lines:
                 batch.append(l.decode("utf-8", "surrogateescape") + "\n")
             if batch and first is None:
                 first = time.time()
-            if len(batch) < max_lines and (first is None or time.time() - first < max_wait):
+            # 持续有数据但一直不换行（\r 进度条）：最多 max_wait 秒交出一次
+            partial_due = bool(buf) and not batch and time.time() - partial_at >= max_wait
+            if not partial_due and len(batch) < max_lines and (first is None or time.time() - first < max_wait):
                 continue
+        if buf and (not ready or partial_due):
+            batch.append(_Partial(buf.decode("utf-8", "surrogateescape")))
+            buf = b""
         if batch:
             yield batch
             batch, first = [], None
@@ -172,7 +217,7 @@ def cmd_annotate(args):
     color = _color(args)
     files = args.files or ["-"]
     if args.list:
-        return _print_list(_collect(ann, _read_all(files)), color, args.phonetic)
+        return _print_list(_collect(ann, _prose(_read_all(files))), color, args.phonetic)
     sys.stdout.reconfigure(line_buffering=True, errors="surrogateescape")
     dangling = False  # 上一次输出是否停在行中（原行末尾无换行且没有注脚）
     for f in files:
@@ -181,19 +226,48 @@ def cmd_annotate(args):
             dangling = False
         with (contextlib.nullcontext(sys.stdin) if f == "-"
               else open(f, encoding="utf-8", errors="surrogateescape", newline="")) as stream:
+            pending = None  # 已原样写出、还在等换行的行前缀（只用于抽词）
             for batch in _batches(stream):
-                bodies = [raw.rstrip("\n") for raw in batch]
-                ann.prefetch([strip_ansi(b) for b in bodies])
-                for raw, body in zip(batch, bodies):
-                    hits = ann.hits(strip_ansi(body))
+                rows = []  # (原文, 要写出的部分, 用于抽词的文本或 None, body 中被覆盖的前缀长度或 None)
+                for raw in batch:
+                    body = raw.rstrip("\n")
+                    full = body if pending is None else pending + body
+                    if isinstance(raw, _Partial):
+                        rows.append((raw, body, None, None))
+                        pending = _pending_tail(full)
+                    else:  # 完成行只按终端上最后留下的一段（最后一个 \r 之后）抽词
+                        cut = _visible_start(full)
+                        rows.append((raw, body, full[cut:], cut if pending is None else None))
+                        pending = None
+                ann.prefetch([strip_ansi(full) for _, _, full, _ in rows if full is not None])
+                for raw, body, full, cut in rows:  # cut：body 中被覆盖部分的长度；None 表示行首已写出过
+                    if full is None:  # 未完成行：原样立即写出，换行到了再注释
+                        if not args.json:
+                            sys.stdout.write(body)
+                            sys.stdout.flush()
+                            dangling = dangling or bool(body)
+                        continue
+                    hits = ann.hits(strip_ansi(full))
                     if args.json:
                         for h in hits:
                             print(A.hit_json(h))
                         continue
                     # 有注脚时注脚行总以换行结尾；只有原样透传的行才保留"原行无换行就不补"
                     end = "\n" if hits or raw.endswith("\n") else ""
-                    sys.stdout.write(A.render_line(body, hits, color, args.phonetic) + end)
-                    dangling = not end and bool(body)
+                    if cut is None:  # 行首已经写出过：只补剩下的部分，注脚照常
+                        out = body + ("\n" + A.render_notes(hits, color, args.phonetic) if hits else "")
+                    else:  # 被覆盖的前缀原样写出，下划线只加在最后一段上
+                        out = body[:cut] + A.render_line(body[cut:], hits, color, args.phonetic)
+                    sys.stdout.write(out + end)
+                    dangling = not end and bool(out or (cut is None and dangling))
+            if pending is not None:  # 流结束时最后一行没有换行：按整行补注脚
+                hits = ann.hits(strip_ansi(pending))
+                if args.json:
+                    for h in hits:
+                        print(A.hit_json(h))
+                elif hits:
+                    sys.stdout.write("\n" + A.render_notes(hits, color, args.phonetic) + "\n")
+                    dangling = False
 
 
 def cmd_screen(args):
@@ -237,8 +311,7 @@ def history_path() -> str:
 
 def agent_words(text: str, agent: str, args) -> list[dict]:
     """去掉 fenced 代码块后取生词，并把结果追加到历史文件。"""
-    prose = FENCE_RE.sub("", text)
-    hits = _collect(_annotator(args), prose)
+    hits = _collect(_annotator(args), _prose(text))
     words = [json.loads(A.hit_json(h)) for h in hits]
     if words:
         os.makedirs(data_dir(), exist_ok=True)
