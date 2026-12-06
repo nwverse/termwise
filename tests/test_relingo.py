@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -38,11 +39,15 @@ class StubClient:
         return r
 
 
-def lexicon(tmp, responses, token=None):
-    lex = RelingoLexicon(dict(CFG), "relingo-Intermediate", tmp, None, token)
+def lexicon(tmp, responses, token=None, **cfg):
+    lex = RelingoLexicon(dict(CFG, **cfg), "relingo-Intermediate", tmp, None, token)
     lex.client = StubClient(responses)
     lex.client.token = token
     return lex
+
+
+def ephemeral(target):
+    return {"words": [{"word": "ephemeral", "translations": [{"pos": "ADJ", "target": target}]}]}
 
 
 class RelingoTest(unittest.TestCase):
@@ -136,6 +141,53 @@ class RelingoTest(unittest.TestCase):
             self.assertEqual([fn for fn, _ in b.client.calls], ["getUserInfo", "parseContent3"])
             legacy = b.db.execute("SELECT count(*) FROM words WHERE level LIKE '%|user'").fetchone()[0]
             self.assertEqual(legacy, 0)
+
+    def test_cache_is_partitioned_by_native_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            zh = lexicon(tmp, [ephemeral("短暂")])
+            self.assertEqual(zh.lookup(["ephemeral"])["ephemeral"].translation, "adj. 短暂")
+
+            # 换释义语言后不能复用中文结果，必须按新语言重新请求（#28）。
+            ja = lexicon(tmp, [ephemeral("はかない")], native="ja")
+            self.assertEqual(ja.lookup(["ephemeral"])["ephemeral"].translation, "adj. はかない")
+            self.assertEqual([b["to"] for b in ja.client.bodies], ["ja"])
+
+            # 两种语言各用各的缓存，来回切换都不再请求。
+            for native, translation in (("zh", "adj. 短暂"), ("ja", "adj. はかない")):
+                again = lexicon(tmp, [], native=native)
+                self.assertEqual(again.lookup(["ephemeral"])["ephemeral"].translation, translation)
+                self.assertEqual(again.client.bodies, [])
+
+    def test_authenticated_cache_is_partitioned_by_native_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            zh = lexicon(tmp, [{"_id": "account-a"}, ephemeral("短暂")], "token-a")
+            self.assertEqual(zh.lookup(["ephemeral"])["ephemeral"].translation, "adj. 短暂")
+
+            # 账号映射与语言无关：不重新识别账号，只按新语言查词。
+            ja = lexicon(tmp, [ephemeral("はかない")], "token-a", native="ja")
+            self.assertEqual(ja.lookup(["ephemeral"])["ephemeral"].translation, "adj. はかない")
+            self.assertEqual([fn for fn, _ in ja.client.calls], ["parseContent3"])
+
+            back = lexicon(tmp, [], "token-a")
+            self.assertEqual(back.lookup(["ephemeral"])["ephemeral"].translation, "adj. 短暂")
+            self.assertEqual(back.client.calls, [])
+
+    def test_legacy_cache_without_language_is_invalidated(self):
+        item = json.dumps(ephemeral("短暂")["words"][0])
+        legacy_levels = ["relingo-Intermediate|anon", "relingo-Intermediate|account:account-a"]
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = lexicon(tmp, [])
+            seed.db.executemany("INSERT INTO words VALUES (?,?,?,?)",
+                                [(level, "ephemeral", item, time.time()) for level in legacy_levels])
+            seed.db.commit()
+
+            # 旧行没记录释义语言，不能归到当前语言：即使语言没变也重新请求。
+            zh = lexicon(tmp, [ephemeral("短暂")])
+            self.assertEqual(zh.lookup(["ephemeral"])["ephemeral"].translation, "adj. 短暂")
+            self.assertEqual(len(zh.client.bodies), 1)
+            levels = [level for level, in zh.db.execute("SELECT level FROM words")]
+            self.assertEqual(len(levels), 1)
+            self.assertNotIn(levels[0], legacy_levels)
 
     def test_failure_falls_back_without_caching(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -368,6 +420,151 @@ class OnlyDictionaryWordsTest(unittest.TestCase):
             self.assertEqual([b["words"] for b in lex.client.bodies],
                              [["ephemeral", "syntheticprivateidentifier"]])
             self.assertEqual(err.getvalue(), "")
+
+
+class TokenStorageTest(unittest.TestCase):
+    """#32：文件回退登录成功后，旧钥匙串 token 不能继续覆盖新账号。"""
+
+    def test_file_fallback_beats_readable_stale_keychain(self):
+        old, new = "synthetic-old", "synthetic-new"
+
+        def security(args, **kwargs):
+            if args[:2] == ["security", "-i"]:
+                return subprocess.CompletedProcess(args, 1, "", "write denied")
+            if args[:2] == ["security", "find-generic-password"]:
+                return subprocess.CompletedProcess(args, 0, old + "\n", "")
+            raise AssertionError(args)
+
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.dict(os.environ, {"TW_CONFIG": os.path.join(d, "config.toml")}), \
+             mock.patch.object(relingo.subprocess, "run", side_effect=security):
+            where = relingo.save_token(new, insecure_storage=True)
+            self.assertIn("文件", where)
+            # 新进程同样选中新 token：不依赖进程内状态。
+            self.assertEqual(relingo.get_token(), new)
+            self.assertIn("文件", relingo.token_storage())
+
+    def test_keychain_save_clears_the_file_preference(self):
+        new = "synthetic-keychain-token"
+        state = {"keychain": None}
+
+        def security(args, **kwargs):
+            if args[:2] == ["security", "-i"]:
+                state["keychain"] = new
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[:2] == ["security", "find-generic-password"]:
+                return subprocess.CompletedProcess(args, 0, (state["keychain"] or "") + "\n", "")
+            raise AssertionError(args)
+
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.dict(os.environ, {"TW_CONFIG": os.path.join(d, "config.toml")}), \
+             mock.patch.object(relingo.subprocess, "run", side_effect=security):
+            relingo._set_file_preferred(True)
+            relingo.save_token(new)
+            self.assertEqual(relingo.get_token(), new)
+            self.assertFalse(os.path.exists(relingo._file_preferred_path()))
+
+
+def _item(mastered=False):
+    return {"word": "ephemeral", "mastered": mastered,
+            "translations": [{"pos": "ADJ", "target": "短暂"}]}
+
+
+class MemoryCacheExpiryTest(unittest.TestCase):
+    """#29：同一实例（tail -f … | tw -a）里，内存结果也要按 TTL / 退避到期后重新查询。
+    用真实 Client，只替换 urlopen 和时钟。"""
+
+    TTL = 3600.0
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.now = 1_000_000.0
+        clock = mock.patch.object(relingo.time, "time", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        net = mock.patch.object(relingo.urllib.request, "urlopen", side_effect=self._respond)
+        net.start()
+        self.addCleanup(net.stop)
+        self.responses, self.sent = [], []
+        self.lex = self._open()
+
+    def _open(self, ttl=None):
+        ttl = self.TTL if ttl is None else ttl
+        lex = RelingoLexicon(dict(CFG, cache_ttl_hours=ttl / 3600), "relingo-Intermediate",
+                             self.tmp, None)
+        self.addCleanup(lex.db.close)
+        return lex
+
+    def _respond(self, req, timeout):
+        self.sent.append(json.loads(req.data)["words"])
+        r = self.responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return io.BytesIO(json.dumps({"code": 0, "data": r}).encode())
+
+    def test_positive_entry_expires_after_ttl(self):
+        self.responses = [{"words": [_item(mastered=False)]}, {"words": [_item(mastered=True)]}]
+        self.assertTrue(self.lex.lookup(["ephemeral"])["ephemeral"].hard)
+        self.now += self.TTL - 1
+        self.assertTrue(self.lex.lookup(["ephemeral"])["ephemeral"].hard)
+        self.assertEqual(len(self.sent), 1)  # TTL 内不重复请求
+        self.now += 2
+        self.assertFalse(self.lex.lookup(["ephemeral"])["ephemeral"].hard)
+        self.assertEqual(self.sent, [["ephemeral"], ["ephemeral"]])
+
+    def test_negative_entry_expires_after_ttl(self):
+        self.responses = [{"words": []}, {"words": [_item()]}]
+        self.assertEqual(self.lex.lookup(["ephemeral"]), {})
+        self.now += self.TTL + 1
+        self.assertIn("ephemeral", self.lex.lookup(["ephemeral"]))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_expired_memory_prefers_fresher_disk_row(self):
+        self.responses = [{"words": [_item(mastered=False)]}, {"words": [_item(mastered=True)]}]
+        self.lex.lookup(["ephemeral"])
+        self.now += self.TTL + 1
+        other = self._open()  # 另一个进程已经刷新过磁盘缓存
+        self.assertFalse(other.lookup(["ephemeral"])["ephemeral"].hard)
+        self.now += 1
+        self.assertFalse(self.lex.lookup(["ephemeral"])["ephemeral"].hard)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_zero_ttl_keeps_memory_for_min_lifetime(self):
+        lex = self._open(ttl=0)
+        self.responses = [{"words": [_item()]}, {"words": [_item(mastered=True)]}]
+        self.assertTrue(lex.lookup(["ephemeral"])["ephemeral"].hard)  # prefetch()
+        self.now += 0.5
+        self.assertTrue(lex.lookup(["ephemeral"])["ephemeral"].hard)  # 同一批逐行 hits()
+        self.now += 30
+        lex.lookup(["ephemeral"])  # 相邻几行
+        self.assertEqual(len(self.sent), 1)
+        self.now += relingo.MEM_MIN_LIFETIME
+        self.assertFalse(lex.lookup(["ephemeral"])["ephemeral"].hard)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_transient_failure_is_retried_after_backoff(self):
+        self.responses = [relingo.urllib.error.URLError("offline"), {"words": [_item()]}]
+        self.assertEqual(self.lex.lookup(["ephemeral"]), {})
+        self.now += 10  # 仍在 30s 退避期内：不重试
+        self.assertEqual(self.lex.lookup(["ephemeral"]), {})
+        self.assertEqual(len(self.sent), 1)
+        self.now += 25
+        self.assertTrue(self.lex.lookup(["ephemeral"])["ephemeral"].hard)
+        self.assertEqual(len(self.sent), 2)
+        self.now += 1  # 恢复后的结果按 TTL 正常缓存
+        self.lex.lookup(["ephemeral"])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_fallback_during_backoff_is_retried_when_backoff_ends(self):
+        self.lex.client._set_state(down_until=self.now + 100)
+        self.responses = [{"words": [_item()]}]
+        self.assertEqual(self.lex.lookup(["ephemeral"]), {})
+        self.assertEqual(self.sent, [])
+        self.now += 101
+        self.assertIn("ephemeral", self.lex.lookup(["ephemeral"]))
+        self.assertEqual(len(self.sent), 1)
 
 
 if __name__ == "__main__":

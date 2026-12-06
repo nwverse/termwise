@@ -2,6 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Turn, Word } from '../types'
+import { annotate } from './annotate'
+export { annotate } from './annotate'
 
 // Each Claude reply goes through `tw agent` (fenced code stripped, words
 // judged by Relingo with the local dictionary as fallback); the result is kept
@@ -31,58 +33,6 @@ const isInlineHidden = atom(
 function gloss(translation: string): string {
   const s = translation.replace(/^\s*(?:(?:\[[^\]]*\]|[a-z]+\.|&)\s*)+/i, '')
   return (s.split(/[，,；;]/)[0] ?? '').trim()
-}
-
-// Spans never annotated: fenced and inline code, link targets, URLs, and the
-// code noise textproc.SKIP_RE skips in tw (paths, file names, flags,
-// snake_case), so `src/mitigate/handler.ts`, `--ephemeral` and
-// `idempotent_key` are drawn unchanged.
-const SKIP = new RegExp(
-  [
-    /```[\s\S]*?(?:```|$)/, // fenced code
-    /`[^`\n]*`/, // inline code
-    /\]\([^)]*\)/, // link target
-    /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+/, // URL
-    /[\w.+-]+@[\w-]+\.[\w.-]+/, // e-mail
-    /(?:~|\.{1,2})?\/[\w.@~/-]+/, // path /a/b ./x ~/y
-    /[\w.-]+(?:\/[\w.@-]+)+/, // relative path src/foo.ts
-    /\b[\w-]+\.[a-z]{1,4}\b/, // file name foo.py
-    /(?<![\w-])--?[a-zA-Z][\w-]*/, // command-line flag
-    /\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b/, // snake_case
-  ].map(r => r.source).join('|'),
-  'g',
-)
-// A whole word only: not glued to identifier or path characters.
-const WORD = /(?<![\w/@$-])(?<!\w\.)[A-Za-z][A-Za-z'-]*[A-Za-z](?![\w/@-]|\.\w)/g
-// Contraction suffix, as termwise's textproc masks it: "heuristic's" is
-// looked up (and glossed) as "heuristic", "don't" as "do".
-const CONTRACTION = /(?:n't|'(?:t|s|ll|re|ve|d|m))$/i
-
-// Like the Relingo extension: "meticulous" → "meticulous（细致）", first
-// occurrence of each word only, prose only.
-export function annotate(text: string, dict: Map<string, string>): string {
-  if (dict.size === 0) return text
-  const seen = new Set<string>()
-  const mark = (prose: string) =>
-    prose.replace(WORD, w => {
-      let stem = w
-      if (!dict.has(w.toLowerCase())) {
-        const c = CONTRACTION.exec(w)
-        if (c) stem = w.slice(0, c.index)
-      }
-      const key = stem.toLowerCase()
-      const g = dict.get(key)
-      if (!g || seen.has(key)) return w
-      seen.add(key)
-      return `${stem}（${g}）${w.slice(stem.length)}`
-    })
-  let out = ''
-  let last = 0
-  for (const m of text.matchAll(SKIP)) {
-    out += mark(text.slice(last, m.index)) + m[0]
-    last = (m.index ?? 0) + m[0].length
-  }
-  return out + mark(text.slice(last))
 }
 
 // Terminal cells a string takes: CJK and full-width characters count two.

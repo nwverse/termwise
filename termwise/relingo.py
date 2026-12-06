@@ -25,6 +25,10 @@ KEYCHAIN_ACCOUNT = "token"
 EXTENSION_ID = "dpphkcfmnbkdpmgneljgdhfnccnhmfig"
 AUTH_ERRORS = {"invalid signature", "illegal user token", "missing user token"}
 AUTH_CODES = {2001, 2002}
+# 内存结果的最短寿命（秒）。cache_ttl_hours <= 0（不缓存）时内存结果若立即过期，同一批的
+# prefetch() 与逐行 hits() 会各发一次请求；保留一分钟覆盖一批及相邻几行，过后仍会重新查询。
+# 只作用于内存：磁盘缓存仍按 TTL 判定新鲜度，退避期间的回退结果仍在退避结束时到期。
+MEM_MIN_LIFETIME = 60.0
 POS = {"ADJ": "adj.", "NOUN": "n.", "VERB": "v.", "ADV": "adv.", "PRON": "pron.",
        "ADP": "prep.", "CONJ": "conj.", "CCONJ": "conj.", "NUM": "num.", "INTJ": "int.",
        "DET": "det.", "AUX": "aux.", "PROPN": "n."}
@@ -52,10 +56,31 @@ def _keychain_get() -> Optional[str]:
     return r.stdout.strip() or None
 
 
-def get_token() -> Optional[str]:
-    tok = _keychain_get()
-    if tok:
-        return tok
+def _file_preferred_path() -> str:
+    """标记「最近一次保存落到文件」：回退存文件后，旧钥匙串条目不能再盖住新账号（#32）。"""
+    return credentials_path() + ".preferred"
+
+
+def _file_preferred() -> bool:
+    return os.path.exists(_file_preferred_path())
+
+
+def _set_file_preferred(on: bool) -> None:
+    path = _file_preferred_path()
+    if not on:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("file\n")
+    os.chmod(path, 0o600)
+
+
+def _file_token() -> Optional[str]:
     try:
         with open(credentials_path(), encoding="utf-8") as f:
             return f.read().strip() or None
@@ -63,7 +88,21 @@ def get_token() -> Optional[str]:
         return None
 
 
+def get_token() -> Optional[str]:
+    # 上次保存明确落到文件时，文件里的新 token 优先于可能残留的旧钥匙串条目（#32）。
+    if _file_preferred():
+        tok = _file_token()
+        if tok:
+            return tok
+    tok = _keychain_get()
+    if tok:
+        return tok
+    return _file_token()
+
+
 def token_storage() -> str:
+    if _file_preferred() and _file_token():
+        return f"文件 {credentials_path()}"
     if _keychain_get():
         return "钥匙串"
     return f"文件 {credentials_path()}" if os.path.exists(credentials_path()) else "无"
@@ -82,6 +121,7 @@ def save_token(token: str, insecure_storage: bool = False) -> str:
         ok, err = False, "找不到 security 命令（非 macOS 无钥匙串）"
     if ok and _keychain_get() == token:
         _remove_credentials_file()
+        _set_file_preferred(False)
         return "钥匙串（service=termwise-relingo）"
     if not insecure_storage:
         raise RuntimeError("写入钥匙串失败（当前环境可能无法访问钥匙串）："
@@ -93,14 +133,16 @@ def save_token(token: str, insecure_storage: bool = False) -> str:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(token + "\n")
     os.chmod(path, 0o600)
+    _set_file_preferred(True)
     return f"文件 {path}（权限 600）"
 
 
 def _remove_credentials_file():
-    try:
-        os.remove(credentials_path())
-    except OSError:
-        pass
+    for p in (credentials_path(), _file_preferred_path()):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
 
 
 def delete_token() -> bool:
@@ -120,6 +162,7 @@ def delete_token() -> bool:
         deleted = False
     path = credentials_path()
     had_file = os.path.exists(path)
+    _set_file_preferred(False)
     if had_file:
         try:
             os.remove(path)
@@ -314,8 +357,9 @@ class RelingoLexicon:
             CREATE TABLE IF NOT EXISTS account_tokens (token_hash TEXT PRIMARY KEY,
                                                        account_key TEXT NOT NULL);
         """)
-        # 旧的 |user 行无法判断属于哪个账号，只能失效，不能迁移给当前登录者。
-        self.db.execute("DELETE FROM words WHERE level LIKE '%|user'")
+        # 旧的 |user 行无法判断属于哪个账号，不含 |to: 的行无法判断是哪种释义语言，
+        # 只能失效，不能迁移给当前登录者或当前语言。
+        self.db.execute("DELETE FROM words WHERE level NOT LIKE '%|to:%'")
         self.db.commit()
         self.client = Client(cfg, self.db, token)
         self.authenticated = bool(token)
@@ -329,6 +373,10 @@ class RelingoLexicon:
             self._account_key = row[0] if row else None
         self._account_key_ready = bool(self._account_key)
         self.mem: dict[str, Optional[Entry]] = {}
+        # 内存结果的到期时刻：成功结果跟磁盘缓存一样按 TTL，回退结果到退避结束为止
+        self.mem_expires: dict[str, float] = {}
+        self._negative: set[str] = set()
+        self._unknown: set[str] = set()
         self.warned: set[str] = set()
         self.stats = {"requests": 0, "cached": 0, "fallback": 0}
 
@@ -359,14 +407,26 @@ class RelingoLexicon:
         known = self.fallback.lookup(words)
         return [w for w in words if w in known]
 
+    def _ttl(self) -> float:
+        return float(self.cfg["cache_ttl_hours"]) * 3600
+
+    def _ttl_until(self, fetched_at: float, now: float) -> float:
+        return max(fetched_at + self._ttl(), now + MEM_MIN_LIFETIME)
+
+    def _remember(self, word: str, entry: Optional[Entry], until: float):
+        self.mem[word] = entry
+        self.mem_expires[word] = until
+
     def lookup(self, words: Iterable[str]) -> dict[str, Entry]:
         words = sorted({w for w in words if w})
         out: dict[str, Entry] = {}
-        todo = [w for w in words if w not in self.mem]
+        now = time.time()
+        # 已过期的内存结果重新走查询流程（流式进程会一直开着同一个实例）
+        todo = [w for w in words if w not in self.mem or self.mem_expires.get(w, 0) < now]
         # 1) 磁盘缓存
         if todo:
-            ttl = float(self.cfg["cache_ttl_hours"]) * 3600
-            fresh_after = time.time() - ttl
+            ttl = self._ttl()
+            fresh_after = now - ttl
             rows = {}
             cache_level = self._cache_level()
             if cache_level:
@@ -375,24 +435,39 @@ class RelingoLexicon:
                     q = f"SELECT word, item, fetched_at FROM words WHERE level=? AND word IN ({','.join('?' * len(chunk))})"
                     for w, item, at in self.db.execute(q, [cache_level, *chunk]):
                         if at >= fresh_after:
-                            rows[w] = item
-            for w, item in rows.items():
-                self.mem[w] = self._entry(w, json.loads(item) if item else None)
+                            rows[w] = (item, at)
+            for w, (item, at) in rows.items():
+                self._remember(w, self._entry(w, json.loads(item) if item else None),
+                               self._ttl_until(at, now))
+                self._unknown.discard(w)
+                if item is None:
+                    self._negative.add(w)
+                else:
+                    self._negative.discard(w)
                 self.stats["cached"] += 1
-            todo = [w for w in todo if w not in self.mem]
+            todo = [w for w in todo if w not in rows]
         # 2) 只把本地词典认识的词发给服务端；其余词不发，视为非生词
         send = self._sendable(todo)
         for w in set(todo) - set(send):
-            self.mem[w] = None
+            self._remember(w, None, float("inf"))
+            self._negative.discard(w)
         # 3) 请求服务端
         if send:
             self._fetch(send)
-        jargon = self._local_jargon([w for w in words if self.mem.get(w) is None])
+        jargon = self._local_jargon([w for w in words if w in self._negative])
         for w in words:
-            e = self.mem.get(w) or jargon.get(w)
+            e = jargon.get(w) or self.mem.get(w)
             if e:
                 out[w] = e
         return out
+
+    def was_negative(self, word: str) -> bool:
+        """Whether the most recent lookup got a successful server-side negative."""
+        return word in self._negative
+
+    def was_unknown(self, word: str) -> bool:
+        """Whether the most recent lookup failed before Relingo could decide."""
+        return word in self._unknown
 
     def _local_jargon(self, words: list[str]) -> dict[str, Entry]:
         """Relingo 不收录的计算机术语（如 idempotent）：本地无词频、无考试标签、只有 [计] 义项。
@@ -405,10 +480,14 @@ class RelingoLexicon:
                 out[w] = Entry(e.word, e.phonetic, e.translation, 0, "", hard=True, source="local")
         return out
 
+    def _namespace(self, identity: str) -> str:
+        # 释义语言（native）决定服务端返回的内容，和等级、身份一起隔离缓存。
+        return f"{self.level}|to:{self.cfg['native']}|{identity}"
+
     def _cache_level(self) -> Optional[str]:
         # 登录结果含个人已掌握/生词本，按稳定账号隔离；token 轮换不能改变缓存命名空间。
         if not self.authenticated:
-            return f"{self.level}|anon"
+            return self._namespace("anon")
         if not self._account_key_ready:
             # 退避期间不能为了确定缓存命名空间而绕过 available() 发请求。
             ok, _ = self.client.available()
@@ -421,7 +500,7 @@ class RelingoLexicon:
                 if e.auth:
                     self._warn("auth", "Relingo token 无效或已过期，改为未登录模式（运行 tw auth login 重新登录）")
                     self.client.token, self.authenticated = None, False
-                    return f"{self.level}|anon"
+                    return self._namespace("anon")
                 self._warn("account", f"无法确认 Relingo 账号身份（{e}），本次不读写登录缓存")
                 return None
             identity = ""
@@ -444,7 +523,7 @@ class RelingoLexicon:
             self.db.commit()
         if not self._account_key:
             return None
-        return f"{self.level}|account:{self._account_key}"
+        return self._namespace(f"account:{self._account_key}")
 
     def _fetch(self, words: list[str]):
         ok, why = self.client.available()
@@ -471,7 +550,12 @@ class RelingoLexicon:
             rows = []
             for w in chunk:
                 it = items.get(w)
-                self.mem[w] = self._entry(w, it)
+                self._remember(w, self._entry(w, it), self._ttl_until(now, now))
+                self._unknown.discard(w)
+                if it is None:
+                    self._negative.add(w)
+                else:
+                    self._negative.discard(w)
                 if cache_level:
                     rows.append((cache_level, w, json.dumps(it, ensure_ascii=False) if it else None, now))
             if rows:
@@ -482,8 +566,15 @@ class RelingoLexicon:
         self._warn("fallback", why)
         self.stats["fallback"] += len(words)
         local = self.fallback.lookup(words) if self.fallback else {}
+        # 只放内存，不写缓存；退避结束后重新请求，没有退避（非临时错误）时按 TTL
+        now = time.time()
+        row = self.db.execute("SELECT value FROM state WHERE key='down_until'").fetchone()
+        down_until = float(row[0]) if row else 0.0
+        until = down_until if down_until > now else self._ttl_until(now, now)
         for w in words:
-            self.mem[w] = local.get(w)  # 只放内存，不写缓存
+            self._remember(w, local.get(w), until)
+            self._negative.discard(w)
+            self._unknown.add(w)
 
     def user_info(self) -> dict:
         return self.client.call("getUserInfo", {})

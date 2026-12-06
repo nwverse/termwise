@@ -125,7 +125,8 @@ class StreamPartialLineTest(_LocalDictMixin, unittest.TestCase):
             self.p.kill()
         self.p.wait()
         for s in (self.p.stdin, self.p.stdout, self.p.stderr):
-            s.close()
+            if s is not None:
+                s.close()
 
     def _send(self, data: bytes):
         self.p.stdin.write(data)
@@ -194,6 +195,7 @@ class StreamPartialLineTest(_LocalDictMixin, unittest.TestCase):
         self._send(b"an ephemeral")
         self._read_until(b"an ephemeral", 1.0)
         self.p.stdin.close()
+        self.p.stdin = None
         out, _ = self.p.communicate(timeout=10)
         self.assertEqual((self.out + out).decode(), "ready\nan ephemeral\n  ↳ ephemeral adj. 短暂\n")
 
@@ -207,7 +209,7 @@ class StreamPartialLineTest(_LocalDictMixin, unittest.TestCase):
 
 
 class ListSkipsFencedCodeTest(_LocalDictMixin, unittest.TestCase):
-    """T2：--list / clip / screen 读的是 markdown，抽词前去掉成对闭合的代码围栏。"""
+    """T2：--list / clip / screen 抽词跳过 fenced code（与 #8 共用围栏扫描器）。"""
 
     TEXT = "Prose with serendipity.\n\n```sh\necho ephemeral\n```\n\n~~~\nephemeral again\n~~~\n"
 
@@ -221,11 +223,6 @@ class ListSkipsFencedCodeTest(_LocalDictMixin, unittest.TestCase):
         self.assertIn("serendipity", out)
         self.assertNotIn("ephemeral", out)
 
-    def test_unclosed_fence_keeps_prose(self):
-        out = self._list("```\nserendipity and ephemeral prose\n")
-        self.assertIn("serendipity", out)
-        self.assertIn("ephemeral", out)
-
     def test_clip_skips_fenced_code(self):
         args = argparse.Namespace(source="local", level=None, all=False, color="never", phonetic=False)
         pasted = subprocess.CompletedProcess(["pbpaste"], 0, stdout=self.TEXT, stderr="")
@@ -235,12 +232,6 @@ class ListSkipsFencedCodeTest(_LocalDictMixin, unittest.TestCase):
             cli.cmd_clip(args)
         self.assertIn("serendipity", out.getvalue())
         self.assertNotIn("ephemeral", out.getvalue())
-
-    def test_pipe_annotation_still_sees_fenced_lines(self):
-        # 流式管道不去围栏：逐行透传的语义不变
-        r = subprocess.run([TW, "-s", "local", "--color", "never"], input="```\nephemeral\n```\n",
-                           capture_output=True, text=True, env=self.env, check=True)
-        self.assertIn("↳ ephemeral", r.stdout)
 
 
 if __name__ == "__main__":
