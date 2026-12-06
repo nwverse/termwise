@@ -235,15 +235,25 @@ def history_path() -> str:
     return os.path.join(data_dir(), "agent-words.jsonl")
 
 
+def _append_history(rec: dict):
+    line = json.dumps(rec, ensure_ascii=False).encode("utf-8") + b"\n"
+    os.makedirs(data_dir(), exist_ok=True)
+    with open(history_path(), "a+b") as f:
+        # 手工编辑过的文件末行可能没有换行：先另起一行，免得这条记录和上一条接成一行、两条都读不出来
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                line = b"\n" + line
+        f.write(line)
+
+
 def agent_words(text: str, agent: str, args) -> list[dict]:
     """去掉 fenced 代码块后取生词，并把结果追加到历史文件。"""
     prose = FENCE_RE.sub("", text)
     hits = _collect(_annotator(args), prose)
     words = [json.loads(A.hit_json(h)) for h in hits]
     if words:
-        os.makedirs(data_dir(), exist_ok=True)
-        with open(history_path(), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"ts": time.time(), "agent": agent, "words": words}, ensure_ascii=False) + "\n")
+        _append_history({"ts": time.time(), "agent": agent, "words": words})
     return words
 
 
@@ -273,37 +283,138 @@ def cmd_codex_hook(args):
         print(f"tw codex-hook: {e}", file=sys.stderr)
 
 
+def _history_records(raw: bytes):
+    """一行里的记录。正常是一条；末行没有换行的文件被旧版本追加过时，两条会接在同一行。"""
+    text = raw.decode("utf-8").strip()
+    decoder = json.JSONDecoder()
+    while text:
+        rec, end = decoder.raw_decode(text)
+        if not isinstance(rec, dict):
+            raise ValueError("不是一条记录")
+        yield rec
+        text = text[end:].lstrip()
+
+
+def _whole_records(raw: bytes) -> bool:
+    try:
+        return bool(list(_history_records(raw)))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class _HistoryTail:
+    """增量读历史文件：每次 poll() 交出上次之后新增的记录行（原始字节，不含空行）。
+
+    历史文件没有清理命令，用户只能手动 rm 或 `: >`，所以文件被删除、重建或清空后要从头读，
+    不能拿旧偏移去读新文件。"""
+
+    HEAD_BYTES = 64  # 第一条记录的时间戳在这段里：清空后新写的文件，开头不会和原来一样
+    ATTEMPTS = 3     # 读的时候文件正被改写，就重读；一直在改写就留到下一轮
+
+    def __init__(self, path: str):
+        self.path = path
+        self._forget()
+
+    def _forget(self, file_id=None):
+        self.file_id = file_id  # (st_dev, st_ino)
+        self.pos = 0            # 已交出的字节数，之后的内容还没处理
+        self.head = b""         # 文件开头的 min(pos, HEAD_BYTES) 个字节，来自交出去的内容本身
+
+    @staticmethod
+    def _still(f, size: int, head: bytes) -> bool:
+        """文件至少还有 size 个字节，开头也还是 head。"""
+        f.seek(0)
+        return os.fstat(f.fileno()).st_size >= size and f.read(len(head)) == head
+
+    def poll(self) -> list[bytes]:
+        try:
+            f = open(self.path, "rb", buffering=0)  # 不缓冲：下面每次核对看到的都是文件当前的内容
+        except FileNotFoundError:
+            self._forget()
+            return []
+        with f:
+            st = os.fstat(f.fileno())
+            file_id = (st.st_dev, st.st_ino)
+            if file_id != self.file_id:
+                self._forget(file_id)
+            for _ in range(self.ATTEMPTS):
+                # 被截断，或者原地清空后又长回 pos 以上（inode 和大小都看不出来，只有开头变了）：从头读
+                if not self._still(f, self.pos, self.head):
+                    self._forget(file_id)
+                f.seek(self.pos)
+                data = f.read()
+                # 只处理到最后一个换行：写到一半的记录留到下一轮。
+                # 末尾没有换行但本身是完整记录的（手工编辑过的文件）不用等。
+                end = data.rfind(b"\n") + 1
+                if data[end:].strip() and _whole_records(data[end:]):
+                    end = len(data)
+                # 核对完开头之后文件才被原地改写的话，data 是从新内容中间读出来的。
+                # 读完再核对一遍：开头没变、也没变短，才交出去；否则丢掉重读。
+                if self._still(f, self.pos + len(data), (self.head + data)[:self.HEAD_BYTES]):
+                    self.head = (self.head + data[:end])[:self.HEAD_BYTES]
+                    self.pos += end
+                    return [l for l in data[:end].split(b"\n") if l.strip()]
+                self._forget(file_id)
+        return []
+
+
+def _history_count(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        n = -1
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"要非负整数，得到 {value!r}")
+    return n
+
+
+def _history_block(rec: dict, color: bool) -> str:
+    t = time.strftime("%H:%M", time.localtime(rec["ts"]))
+    head = f"── {t} {rec['agent']} ({len(rec['words'])})"
+    out = [f"{A.DIM}{head}{A.RESET}" if color else head]
+    for w in rec["words"]:
+        star = "★" if w["starred"] else " "
+        out.append(f"{star}{A.CYAN}{w['lemma']}{A.RESET}  {w['translation']}" if color
+                   else f"{star}{w['lemma']}  {w['translation']}")
+    return "\n".join(out)
+
+
 def cmd_history(args):
-    path = history_path()
+    tail = _HistoryTail(history_path())
     color = _color(args)
+    warned = False
+    if hasattr(sys.stdout, "reconfigure"):
+        # 终端编不出来的字符（比如记录里转义写成的半个代理对）显示成 \uXXXX，而不是输出到一半报错退出
+        sys.stdout.reconfigure(errors="backslashreplace")
 
-    def show(rec):
-        t = time.strftime("%H:%M", time.localtime(rec["ts"]))
-        head = f"── {t} {rec['agent']} ({len(rec['words'])})"
-        print(f"{A.DIM}{head}{A.RESET}" if color else head)
-        for w in rec["words"]:
-            star = "★" if w["starred"] else " "
-            print(f"{star}{A.CYAN}{w['lemma']}{A.RESET}  {w['translation']}" if color
-                  else f"{star}{w['lemma']}  {w['translation']}")
+    def blocks(raw: bytes) -> list[str]:
+        """一行里每条记录要显示的文本。不管记录坏成什么样都只是跳过：它不该让长期开着的 -f 退出。"""
+        nonlocal warned
+        out = []
+        try:
+            for rec in _history_records(raw):
+                out.append(_history_block(rec, color))
+        except Exception:  # noqa: BLE001
+            if not warned:
+                warned = True
+                print("tw: 历史文件里有无法解析的记录，已跳过", file=sys.stderr)
+        return out
 
-    lines = open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else []
-    for l in lines[-args.n:]:
-        show(json.loads(l))
+    recent: list[str] = []  # 最新的在前
+    for raw in reversed(tail.poll()):  # 从后往前凑够 n 条读得出来的记录
+        if len(recent) >= args.n:
+            break
+        recent.extend(reversed(blocks(raw)))
+    for block in reversed(recent[:args.n]):
+        print(block)
     if not args.follow:
         return
     sys.stdout.reconfigure(line_buffering=True)
-    pos = os.path.getsize(path) if os.path.exists(path) else 0
     while True:
         time.sleep(0.5)
-        if not os.path.exists(path) or os.path.getsize(path) <= pos:
-            continue
-        with open(path, encoding="utf-8") as f:
-            f.seek(pos)
-            new = f.read()
-            pos = f.tell()
-        for l in new.splitlines():
-            if l.strip():
-                show(json.loads(l))
+        for raw in tail.poll():
+            for block in blocks(raw):
+                print(block)
 
 
 # ---------- 账号 / 配置 / 缓存 ----------
@@ -435,7 +546,7 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("history", help="Agent 回复生词历史")
     p.add_argument("-f", "--follow", action="store_true", help="持续显示新记录")
-    p.add_argument("-n", type=int, default=5, help="先显示最近 n 条（默认 5）")
+    p.add_argument("-n", type=_history_count, default=5, help="先显示最近 n 条（默认 5，0 表示不显示）")
     p.add_argument("--color", choices=["auto", "always", "never"], default="auto")
     p.set_defaults(fn=cmd_history)
 
