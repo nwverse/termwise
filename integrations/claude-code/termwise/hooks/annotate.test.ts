@@ -70,3 +70,51 @@ test('list-indented fences stay intact across blank lines and deeper markers', (
     expect(annotate(code + 'ephemeral outside.', dict)).toBe(code + 'ephemeral（短暂） outside.')
   }
 })
+
+// #47: prose "word/word" slash juxtapositions must annotate both sides, matching termwise.textproc.
+// annotate glosses only the first prose occurrence per dictionary key within one call, so each case uses fresh
+// keys/calls; the slash itself must not glue the adjacent words into the noise ranges.
+test('slash-juxtaposed prose words are annotated on both sides (#47)', () => {
+  const d1 = new Map<string, string>([['idempotent', '幂等'], ['stateless', '无状态']])
+  expect(annotate('idempotent/stateless', d1)).toBe('idempotent（幂等）/stateless（无状态）')
+  const d2 = new Map<string, string>([['synchronous', '同步'], ['asynchronous', '异步']])
+  expect(annotate('Use synchronous/asynchronous calls.', d2))
+    .toBe('Use synchronous（同步）/asynchronous（异步） calls.')
+  const d3 = new Map<string, string>([['client', '客户端'], ['server', '服务端']])
+  expect(annotate('client/server and read/write.', d3))
+    .toBe('client（客户端）/server（服务端） and read/write.')
+  // A sentence-final period must not be read as a dotted path extension (#48 review).
+  const d4 = new Map<string, string>([['idempotent', '幂等'], ['stateless', '无状态']])
+  expect(annotate('The design is idempotent/stateless.', d4))
+    .toBe('The design is idempotent（幂等）/stateless（无状态）.')
+  const d5 = new Map<string, string>([['synchronous', '同步'], ['asynchronous', '异步']])
+  expect(annotate('Prefer synchronous/asynchronous.', d5))
+    .toBe('Prefer synchronous（同步）/asynchronous（异步）.')
+})
+
+// #47: code-like paths (extension, digit, multiple segments) stay one noise span; a bare two-segment pure-letter
+// path is split into words by both entries (documented in the issue's suggested behavior).
+test('code-like relative paths stay noise and bare letter paths split (#47)', () => {
+  const d = new Map<string, string>([['src', '源码'], ['latency', '延迟'], ['server', '服务端']])
+  expect(annotate('see src/latency.rs here', d)).toBe('see src/latency.rs here')
+  expect(annotate('path a/b/c and v2/api', d)).toBe('path a/b/c and v2/api')
+  expect(annotate('see src/server here', d)).toBe('see src（源码）/server（服务端） here')
+})
+
+// #48 review: letters-only npm scoped packages stay one code span (no gloss inside the name).
+test('npm scoped packages stay noise (#48 review)', () => {
+  const d = new Map<string, string>([['angular', '动画'], ['animations', '动画'], ['emotion', '风格'],
+    ['styled', '样式'], ['prisma', '数据库'], ['client', '客户端']])
+  expect(annotate('Add @angular/animations to imports.', d)).toBe('Add @angular/animations to imports.')
+  expect(annotate('Use @emotion/styled for theming.', d)).toBe('Use @emotion/styled for theming.')
+  expect(annotate('Install @prisma/client now.', d)).toBe('Install @prisma/client now.')
+  // E-mail must not match the scope rule.
+  expect(annotate('mail user@host/contact now', d)).not.toContain('@host/contact（')
+})
+
+// #47: a pure a-f 7+ letter hash-shaped word is ordinary prose (the Python SKIP_RE hash rule now requires a digit).
+test('pure letter hash-shaped words remain annotatable (#47)', () => {
+  const d = new Map<string, string>([['defaced', '被篡改'], ['effaced', '抹去']])
+  expect(annotate('The page was defaced and effaced.', d))
+    .toBe('The page was defaced（被篡改） and effaced（抹去）.')
+})

@@ -67,5 +67,53 @@ class TextprocTest(unittest.TestCase):
         self.assertEqual(words[1].text, "O\u2019Reilly")
 
 
+    # #47: 斜杠并列的普通英文词（word/word）不是相对路径，两边的词都要能被标注。
+    def test_slash_juxtaposition_prose_words_are_kept(self):
+        # min_len=3 会丢掉 is/or/A/B 这类短词；关键是斜杠两侧的长词不再被掩。
+        self.assertEqual(norms("The design is idempotent/stateless and ubiquitous."),
+                         ["the", "design", "idempotent", "stateless", "and", "ubiquitous"])
+        self.assertEqual(norms("Use synchronous/asynchronous calls; and/or retries."),
+                         ["use", "synchronous", "asynchronous", "calls", "and", "retries"])
+        self.assertEqual(norms("client/server and read/write, A/B testing"),
+                         ["client", "server", "and", "read", "write", "testing"])
+        # A sentence-final period is the commonest case and must not be read as a dotted path extension (#48 review).
+        self.assertEqual(norms("The design is idempotent/stateless."),
+                         ["the", "design", "idempotent", "stateless"])
+        self.assertEqual(norms("Prefer synchronous/asynchronous."),
+                         ["prefer", "synchronous", "asynchronous"])
+
+    # #47: 带代码形态（扩展名、数字、下划线/点、多段斜杠）的路径仍整段跳过。
+    def test_relative_path_still_masked_when_it_looks_like_code(self):
+        for s in ("src/foo.ts", "a/b/c", "v2/api", "./x",
+                  "a/docker-compose.override.yml", "$report-latency/ephemeral",
+                  "'src/latency.rs'", "pool.sks-keyservers.net"):
+            self.assertEqual(norms(f"see {s} done"), ["see", "done"], s)
+
+    # #47: 两段纯字母单斜杠的 src/server 按 issue 约定拆开查词（这些词在基础/devwords 里不会出注脚），
+    # 但不再被静默整段掩掉。
+    def test_plain_two_segment_letter_path_is_split(self):
+        self.assertEqual(norms("see src/server done"), ["see", "src", "server", "done"])
+
+    # #48 review: letters-only npm scoped packages must stay masked as one code token.
+    def test_npm_scoped_package_is_masked(self):
+        for s in ("@angular/animations", "@emotion/styled", "@prisma/client",
+                  "@types/node", "@radix-ui/react-dialog"):
+            self.assertEqual(norms(f"add {s} now"), ["add", "now"], s)
+        # An e-mail must not be swallowed by the scope rule.
+        self.assertEqual(norms("mail user@host/contact now"),
+                         ["mail", "user", "host", "contact", "now"])
+
+    # #47: 只由 a–f 组成、长度 >=7 的真实单词不是 commit hash；含数字的十六进制 hash 仍跳过。
+    def test_pure_letter_hash_shaped_words_are_kept(self):
+        self.assertEqual(norms("The page was defaced and effaced; the request acceded."),
+                         ["the", "page", "was", "defaced", "and", "effaced", "the", "request", "acceded"])
+
+    def test_commit_hashes_with_digits_still_masked(self):
+        for s in ("deadbe1", "abcdef0", "1a2b3c4d", "01234567"):
+            self.assertNotIn(s, norms(s))
+        # 纯字母的 7 位 hex 形态按普通词处理（真实全字母 hash 概率约 0.1%，与 mod 入口一致）
+        self.assertIn("deadbeef", norms("the word deadbeef appears"))
+
+
 if __name__ == "__main__":
     unittest.main()

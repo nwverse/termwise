@@ -7,16 +7,25 @@ const LINK_OR_NOISE = new RegExp(
     /\]\([^)]*\)/, // link target
     /(?<![a-zA-Z0-9+.-])[0-9+.-]*[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+/, // URL
     /(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+/, // e-mail
-    /(?:~|\.{1,2})?\/[\w.@~/-]+/, // path /a/b ./x ~/y
-    /(?<![\w.-])[\w.-]+(?:\/[\w.@-]+)+/, // relative path src/foo.ts
+    // Absolute/home/relative-slash paths; the left boundary stops the rule at the internal slash of a prose
+    // "word/word" juxtaposition (idempotent/stateless), which is not a path (#47).
+    /(?<![\w.-])(?:~|\.{1,2})?\/[\w.@~/-]+/, // path /a/b ./x ~/y
+    // npm scoped package @angular/animations: a leading @ plus slash segment is a strong code signal even for
+    // letters-only scopes, which the relative-path lookahead would otherwise read as a prose pair (#48 review).
+    /(?<![\w.-])@[\w.-]+(?:\/[\w.@-]+)+/,
+    // Relative paths that look like code (two+ slash segments, or a segment with . _ @ digit / a dotted
+    // extension); a bare two-letter-word single slash (client/server) is prose and stays annotatable (#47).
+    /(?<![\w.-])(?=[\w.-]*(?:\/[\w.@-]*){2,}|[\w.-]*[._\d-]|[\w.-]*\/[\w-]*(?:[@\d_]|\.\w))[\w.-]+(?:\/[\w.@-]+)+/, // relative path src/foo.ts; a sentence-final period is not a dotted extension (#48 review)
     /(?<![\w-])(?!--?[a-zA-Z])-*\b(?:[\w-]+\.[a-z]{1,4}\b)+/, // file name / domain foo.py
     /(?<![\w-])--?[a-zA-Z][\w-]*/, // command-line flag
     /\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b/, // snake_case
   ].map(r => r.source).join('|'),
   'g',
 )
-// A whole word only: not glued to identifier or path characters.
-const WORD = /(?<![\w/@$-])(?<!\w\.)[A-Za-z][A-Za-z'-]*[A-Za-z](?![\w/@-]|\.\w)/g
+// A whole word only: not glued to identifier or path characters. A slash is deliberately not a glue character
+// here: after LINK_OR_NOISE masks real paths, a remaining "/" is a prose juxtaposition (sync/async) and both
+// sides must be annotatable, matching termwise.textproc (#47).
+const WORD = /(?<![\w@$-])(?<!\w\.)[A-Za-z][A-Za-z'-]*[A-Za-z](?![\w@-]|\.\w)/g
 // Contraction suffix, as termwise's textproc masks it: "heuristic's" is
 // looked up (and glossed) as "heuristic", "don't" as "do".
 const CONTRACTION = /(?:n't|'(?:t|s|ll|re|ve|d|m))$/i
