@@ -14,9 +14,23 @@ from typing import Iterable, Optional, Protocol
 # 去掉后词根仍成词、意思基本可推的前缀。
 _PREFIXES = ("non", "un", "re", "dis", "mis", "in", "im")
 # 已核对释义的例外。仅凭拼写拆分会把 recurrent 借成 current，把 insure 借成 sure。
+# 第二批来自 #50 在完整 ECDICT 上的扫描：自身 rank 不低、借词根后却掉进阈值的词。
 _NON_COMPOSITIONAL = frozenset({
     "disappoint", "indies", "infancy", "insure", "inversion",
     "recite", "recollect", "recurrent", "revery",
+    # #50：前缀 + 词根的语义推不出本词意思
+    # indifferent 本身入表：indifferently 经 -ly 后缀分支覆盖，否则会借 differently 的 rank
+    "mischief", "invaluable", "infamous", "indifference", "indifferent", "impartially",
+    "dismember", "infusion", "imposition", "dissolution", "reformer",
+    "repress", "refund",
+})
+# 名单词的派生后缀：加在名单词（或其脱落词尾 e 的词干）之后时仍属同一不可拆词族，
+# 如 insure -> insurer/insurance/insuring。后缀白名单防止 stem 前缀误伤同形异源词。
+_FAMILY_SUFFIXES = frozenset({
+    "s", "es", "ed", "ing", "er", "ers", "or", "ors",
+    "ly", "ness", "ment", "ion", "ions", "tion", "tions", "sion",
+    "ity", "ities", "ty", "ance", "ances", "ence", "ences",
+    "able", "ible",
 })
 
 # ECDICT exchange 字段里表示「本词的变形」的类型码：
@@ -152,6 +166,25 @@ def build_db(csv_path: str, db_path: str) -> int:
     return n
 
 
+def _in_non_compositional_family(word: str) -> bool:
+    """Whether word is a listed exception or an inflection/derivation of one.
+
+    A listed stem also covers its common suffix forms (insure -> insurer /
+    insurance); the e-drop branch handles stems losing their final e
+    (insure -> insurer/insured/insuring).
+    """
+    if word in _NON_COMPOSITIONAL:
+        return True
+    for stem in _NON_COMPOSITIONAL:
+        if word.startswith(stem) and word[len(stem):] in _FAMILY_SUFFIXES:
+            return True
+        # e-drop forms: insure -> insurer/insured/insuring (remainder is er/ed/ing)
+        if stem.endswith("e") and word.startswith(stem[:-1]) \
+                and word[len(stem) - 1:] in _FAMILY_SUFFIXES:
+            return True
+    return False
+
+
 class EcdictLexicon:
     def __init__(self, db_path: str, code_mode: bool = True):
         if not os.path.exists(db_path):
@@ -174,7 +207,7 @@ class EcdictLexicon:
         ).fetchone()
 
     def _derived_rank(self, word: str, rank: int) -> int:
-        if word in _NON_COMPOSITIONAL:
+        if _in_non_compositional_family(word):
             return rank
         row = self._get(word)
         if row and "gre" in (row[4] or "").split():
