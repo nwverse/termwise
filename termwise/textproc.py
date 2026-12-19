@@ -31,7 +31,7 @@ SKIP_RE = re.compile(
                       | [\w.-]+(?:/[\w.@-]+)+       # 在这里接着跳过：$dir-old/x  $name-v2.txt
                       | (?:[\w-]+\.(?:[a-z]{1,4})\b)+ ))?
     | `[^`]*`                                # 行内代码
-    | (?<!\w)'[^'\s]{1,40}'                 # 单引号包住的数据 'abc'
+    | (?<!\w)'(?![A-Za-z]+(?:-[A-Za-z]+)*'(?!\w))(?:[^'\n]|'(?=\w)){1,40}'  # 数据/多词字符串整段掩掉；纯字母/连字符术语优先
     | (?<=\w)(?:n't|'(?:t|s|ll|re|ve|d|m))\b # 缩写只掩后缀：heuristic's → heuristic，don't → do
     """,
     re.VERBOSE,
@@ -60,8 +60,8 @@ def _mask(text: str) -> str:
 
 def extract_words(text: str, min_len: int = 3) -> list[Word]:
     """从一行（已去 ANSI）文本里取出待查的英文词，含拆分后的标识符子词。"""
-    # 弯引号 ’ 归一为 '（等长替换，偏移不变），让 don’t、heuristic’s 与直引号走同一套规则
-    masked = _mask(text.replace("\u2019", "'"))
+    # 弯引号 ‘/’ 归一为 '（等长替换，偏移不变），让引号与缩写走同一套规则
+    masked = _mask(text.replace("‘", "'").replace("’", "'"))
     out: list[Word] = []
     for m in TOKEN_RE.finditer(masked):
         tok = m.group().strip("'-")

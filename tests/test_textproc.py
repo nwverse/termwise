@@ -13,8 +13,42 @@ class TextprocTest(unittest.TestCase):
         self.assertEqual(strip_ansi("\x1b[31merror\x1b[0m \x1b]8;;http://x\x07link\x1b]8;;\x07"), "error link")
 
     def test_skip_code_noise(self):
-        s = "see https://example.com/ephemeral src/latency.rs --verbose 0xdeadbeef 1a2b3c4d v1.2.3 `mitigate` 'abc' isn't"
+        s = "see https://example.com/ephemeral src/latency.rs --verbose 0xdeadbeef 1a2b3c4d v1.2.3 `mitigate` 'utf-8' isn't"
         self.assertEqual(norms(s), ["see"])
+
+    def test_single_quoted_plain_words_are_kept(self):
+        expected = ["idempotent", "and", "ephemeral"]
+        self.assertEqual(norms("It is 'idempotent' and 'ephemeral'."), expected)
+        self.assertEqual(norms("It is ‘idempotent’ and ‘ephemeral’."), expected)
+        self.assertEqual(norms("call it 'fire-and-forget' style"),
+                         ["call", "fire", "and", "forget", "style"])
+        self.assertEqual(norms("Choose 'idempotent' or don't choose 'ephemeral'."),
+                         ["choose", "idempotent", "choose", "ephemeral"])
+        self.assertEqual(norms("Compare 'idempotent' with heuristic's 'ephemeral'."),
+                         ["compare", "idempotent", "with", "heuristic", "ephemeral"])
+        expected_with_possessive = ["use", "idempotent", "for", "users", "data"]
+        self.assertEqual(norms("Use 'idempotent' for users' data."), expected_with_possessive)
+        self.assertEqual(norms("Use ‘idempotent’ for users’ data."), expected_with_possessive)
+        expected_s_word = ["use", "class", "for", "users", "data"]
+        self.assertEqual(norms("Use 'class' for users' data."), expected_s_word)
+        self.assertEqual(norms("Use ‘class’ for users’ data."), expected_s_word)
+        self.assertEqual(norms("Use 'status' for users' data."),
+                         ["use", "status", "for", "users", "data"])
+
+    def test_single_quoted_data_and_multi_word_strings_stay_masked(self):
+        self.assertEqual(norms("KeyError: 'user_id' raised"), ["key", "error", "raised"])
+        self.assertEqual(norms("encoding='utf-8' ephemeral"), ["encoding", "ephemeral"])
+        self.assertEqual(norms("commit 'a1b2c3d' ephemeral"), ["commit", "ephemeral"])
+        self.assertEqual(
+            norms("keep 'eventual consistency' and 'some multi word code' here"),
+            ["keep", "and", "here"],
+        )
+        self.assertEqual(norms("keep ‘eventual consistency’ here"), ["keep", "here"])
+        self.assertEqual(norms("keep 'user's data' here"), ["keep", "here"])
+        self.assertEqual(norms("keep 'don't panic' here"), ["keep", "here"])
+        self.assertEqual(norms("keep ‘user’s data’ here"), ["keep", "here"])
+        self.assertEqual(norms("keep ‘don’t panic’ here"), ["keep", "here"])
+        self.assertEqual(norms("keep 'src/latency.rs' here"), ["keep", "here"])
 
     def test_split_identifiers(self):
         self.assertEqual(norms("ConnectionPoolManager retry_count is-idempotent HTTPServer"),
