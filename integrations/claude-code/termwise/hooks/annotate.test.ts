@@ -14,6 +14,8 @@ test('a URL stops at adjacent CJK text and fullwidth punctuation (#54)', () => {
     ['见 https://example.com/a，其中ephemeral状态', '见 https://example.com/a，其中ephemeral（短暂）状态'],
     ['（详见 https://example.com/a）这里ephemeral是关键', '（详见 https://example.com/a）这里ephemeral（短暂）是关键'],
     ['见 https://example.com/a——ephemeral状态', '见 https://example.com/a——ephemeral（短暂）状态'],
+    ["https://a.com的'ephemeral'", "https://a.com的'ephemeral（短暂）'"],
+    ["v2.0.1的'ephemeral'状态", "v2.0.1的'ephemeral（短暂）'状态"],
     ['see https://example.com/a, ephemeral', 'see https://example.com/a, ephemeral（短暂）'],
   ]
   for (const [input, expected] of cases) expect(annotate(input, dict)).toBe(expected)

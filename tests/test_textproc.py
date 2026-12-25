@@ -100,6 +100,25 @@ class TextprocTest(unittest.TestCase):
         w, = extract_words(s)
         self.assertEqual((w.text, s[w.start:w.end]), ("Ephemeral", "Ephemeral"))
 
+    def test_cjk_boundary_does_not_undo_what_main_got_right(self):
+        # 汉字后的单个连字符是构词，不是 flag
+        self.assertEqual(norms("非-ephemeral卷"), ["ephemeral"])
+        # 文件名里混有汉字、单引号数据里混有汉字：整段仍是噪音
+        for s in ("latency报告.md", "latency_报告.md", "latency报告-v2.md", "设计-latency.yaml",
+                  "'缓存latency'", "'latency缓存'"):
+            self.assertEqual(norms(f"see {s} done"), ["see", "done"], s)
+
+    def test_noise_stops_before_cjk_text_with_a_quoted_word(self):
+        for s in ("https://a.com的'ephemeral'", "v2.0.1的'ephemeral'状态", "见 src/foo.ts里的'ephemeral'"):
+            self.assertEqual(norms(s), ["ephemeral"], s)
+
+    def test_long_cjk_lines_stay_linear(self):
+        for unit in ("设", "设.", "设-", "中a-", "设a.md", "'设", "/设", "缓存latency状态ephemeral", "https://a.com/缓存/x"):
+            line = unit * (32000 // len(unit))
+            start = time.process_time()
+            extract_words(line)
+            self.assertLess(time.process_time() - start, 0.5, unit)
+
 
 if __name__ == "__main__":
     unittest.main()
