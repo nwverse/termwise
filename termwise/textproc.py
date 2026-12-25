@@ -37,6 +37,16 @@ SKIP_RE = re.compile(
     re.VERBOSE,
 )
 
+# 中日韩文字、全角标点，以及中文里常用的 — … “ ”。它们和英文之间通常不留空格，但 \S 会吞掉它们，
+# \w 和 \b 又把汉字当成单词字符，所以掩码前先等长换成空格，让 SKIP_RE 的每条规则都在这里断开。
+# 两种情况不换：夹在路径中间的汉字段（docs/设计/latency.md、/wiki/缓存_latency）仍属于路径；
+# 紧挨单引号的汉字留给引号规则，它靠前面的汉字识别出 保持'ephemeral'状态 不是数据。
+_CJK_LETTERS = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
+CJK_RE = re.compile(
+    rf"(/[{_CJK_LETTERS}]+(?=[/._-]\w))"
+    rf"|[\u2014\u2026\u201c\u201d\u3000-\u303f\uff00-\uffef{_CJK_LETTERS}](?!')"
+)
+
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_'-]*")
 # 拆 camelCase / PascalCase / HTTPServer
 CAMEL_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+")
@@ -55,6 +65,7 @@ def strip_ansi(s: str) -> str:
 
 
 def _mask(text: str) -> str:
+    text = CJK_RE.sub(lambda m: m.group(1) or " ", text)
     return SKIP_RE.sub(lambda m: " " * len(m.group()), text)
 
 
