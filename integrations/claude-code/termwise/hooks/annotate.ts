@@ -5,7 +5,7 @@
 const LINK_OR_NOISE = new RegExp(
   [
     /\]\([^)]*\)/, // link target
-    /(?<![a-zA-Z0-9+.-])[0-9+.-]*[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+/, // URL
+    /(?<![a-zA-Z0-9+.-])[0-9+.-]*[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s\u2014\u2026\u201c\u201d\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]+/, // URL; ends at CJK text, which follows without a space
     /(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+/, // e-mail
     /(?:~|\.{1,2})?\/[\w.@~/-]+/, // path /a/b ./x ~/y
     /(?<![\w.-])[\w.-]+(?:\/[\w.@-]+)+/, // relative path src/foo.ts
