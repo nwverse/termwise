@@ -23,6 +23,8 @@ _NON_COMPOSITIONAL = frozenset({
     "mischief", "invaluable", "infamous", "indifference", "indifferent", "impartially",
     "dismember", "infusion", "imposition", "dissolution", "reformer",
     "repress", "refund",
+    # #52 评审：同样会被借低前缀后词根 rank 的常见词
+    "refine", "incorporation", "miscarriage", "inward", "invocation", "impertinent",
 })
 # 名单词的派生后缀：加在名单词（或其脱落词尾 e 的词干）之后时仍属同一不可拆词族，
 # 如 insure -> insurer/insurance/insuring。后缀白名单防止 stem 前缀误伤同形异源词。

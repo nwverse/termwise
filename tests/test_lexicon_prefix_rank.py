@@ -86,6 +86,20 @@ ROWS = [
     ("fund", "754", "754", "", ""),
     ("refund", "10901", "10901", "ky toefl ielts", ""),
     ("insurer", "6062", "6062", "", ""),
+    # #52 评审第二轮：refine/incorporation/miscarriage/inward/invocation/impertinent
+    ("fine", "660", "660", "cet4", ""),
+    ("refine", "6600", "6600", "cet4 cet6 ky toefl ielts", "d:refined/p:refined/i:refining"),
+    ("corporation", "2025", "2025", "cet4 cet6 ky", ""),
+    ("incorporation", "9153", "9153", "toefl", ""),
+    ("carriage", "3104", "3104", "cet4 cet6", ""),
+    ("miscarriage", "11700", "11700", "ielts", ""),
+    ("ward", "2949", "2949", "cet4 cet6", ""),
+    ("inward", "7924", "7924", "cet4 cet6 ky", ""),
+    ("inwards", "11274", "11274", "cet4 cet6 ky", ""),
+    ("vocation", "9913", "9913", "toefl", ""),
+    ("invocation", "15173", "15173", "toefl", ""),
+    ("pertinent", "9804", "9804", "toefl", ""),
+    ("impertinent", "21868", "21868", "toefl", ""),
 ]
 
 
@@ -167,6 +181,18 @@ class PrefixRankTest(unittest.TestCase):
             ("refund", 10901, "advanced"),
             # 词族形式：insure 在名单里，insurer 不能再拆成 in + surer 借 sure 的 rank
             ("insurer", 6062, "intermediate"),
+            # #52 评审第二轮：这些常见词也必须按自身 rank 判定
+            ("refine", 6600, "basic"),
+            ("refine", 6600, "intermediate"),
+            ("refined", 6600, "basic"),
+            ("refining", 6600, "intermediate"),
+            ("incorporation", 9153, "intermediate"),
+            ("miscarriage", 11700, "advanced"),
+            ("inward", 7924, "basic"),
+            ("inward", 7924, "intermediate"),
+            ("inwards", 11274, "advanced"),
+            ("invocation", 15173, "advanced"),
+            ("impertinent", 21868, "expert"),
         )
         for word, own_rank, level in cases:
             with self.subTest(word=word, level=level):
@@ -181,6 +207,9 @@ class PrefixRankTest(unittest.TestCase):
         for word in ("insurer", "insured", "insuring", "insurance", "insures"):
             self.assertTrue(_in_non_compositional_family(word), word)
         for word in ("represses", "repression", "indifferently"):
+            self.assertTrue(_in_non_compositional_family(word), word)
+        for word in ("refined", "refining", "incorporations", "miscarriages",
+                     "inwards", "invocations", "impertinently"):
             self.assertTrue(_in_non_compositional_family(word), word)
         # 同形开头但后缀不在白名单 / 并非词族的词不能被误伤
         for word in ("ins", "insuree", "refundable-not-a-word"):
