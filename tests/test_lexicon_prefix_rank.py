@@ -56,6 +56,50 @@ ROWS = [
     ("unsupported", "19008", "19008", "", ""),
     ("connect", "1636", "1636", "zk gk cet4 cet6 ky toefl", ""),
     ("disconnect", "8173", "8173", "toefl", ""),
+    # #50：完整 ECDICT 扫描出的「伪前缀」词，借词根词频后会漏掉生词
+    ("chief", "1283", "1283", "gk cet4 ky toefl ielts", ""),
+    ("mischief", "9589", "9589", "cet6 ky ielts", ""),
+    ("valuable", "2236", "2236", "gk cet4 cet6 ky", ""),
+    ("invaluable", "6383", "6383", "cet6 ky toefl ielts", ""),
+    ("famous", "1461", "1461", "zk gk ielts", ""),
+    ("infamous", "7661", "7661", "cet4 toefl", ""),
+    ("difference", "496", "496", "", ""),
+    ("indifference", "7765", "7765", "toefl", ""),
+    ("different", "400", "400", "zk gk", ""),
+    ("differently", "3133", "3133", "cet4", ""),
+    ("indifferent", "7000", "7000", "toefl", ""),
+    ("indifferently", "24432", "24432", "", ""),
+    ("partially", "4379", "4379", "cet4 cet6 toefl", ""),
+    ("impartially", "21833", "21833", "toefl", ""),
+    ("member", "182", "182", "zk gk", ""),
+    ("dismember", "19532", "19532", "toefl", ""),
+    ("fusion", "5165", "5165", "", ""),
+    ("infusion", "9307", "9307", "cet6 toefl", ""),
+    ("position", "345", "345", "", ""),
+    ("imposition", "7215", "7215", "", ""),
+    ("solution", "1058", "1058", "", ""),
+    ("dissolution", "6684", "6684", "", ""),
+    ("former", "442", "442", "", ""),
+    ("reformer", "6701", "6701", "toefl", ""),
+    ("press", "961", "961", "", ""),
+    ("repress", "13023", "13023", "ky toefl", ""),
+    ("fund", "754", "754", "", ""),
+    ("refund", "10901", "10901", "ky toefl ielts", ""),
+    ("insurer", "6062", "6062", "", ""),
+    # #52 评审第二轮：refine/incorporation/miscarriage/inward/invocation/impertinent
+    ("fine", "660", "660", "cet4", ""),
+    ("refine", "6600", "6600", "cet4 cet6 ky toefl ielts", "d:refined/p:refined/i:refining"),
+    ("corporation", "2025", "2025", "cet4 cet6 ky", ""),
+    ("incorporation", "9153", "9153", "toefl", ""),
+    ("carriage", "3104", "3104", "cet4 cet6", ""),
+    ("miscarriage", "11700", "11700", "ielts", ""),
+    ("ward", "2949", "2949", "cet4 cet6", ""),
+    ("inward", "7924", "7924", "cet4 cet6 ky", ""),
+    ("inwards", "11274", "11274", "cet4 cet6 ky", ""),
+    ("vocation", "9913", "9913", "toefl", ""),
+    ("invocation", "15173", "15173", "toefl", ""),
+    ("pertinent", "9804", "9804", "toefl", ""),
+    ("impertinent", "21868", "21868", "toefl", ""),
 ]
 
 
@@ -115,12 +159,61 @@ class PrefixRankTest(unittest.TestCase):
             ("insure", 5378, "basic"),
             ("indies", 6196, "intermediate"),
             ("disappoint", 8204, "basic"),
+            # #50：下表词自身 rank 高于阈值时必须按自身 rank 判定
+            ("mischief", 9589, "intermediate"),
+            ("mischief", 9589, "advanced"),
+            ("invaluable", 6383, "intermediate"),
+            ("infamous", 7661, "intermediate"),
+            ("indifference", 7765, "intermediate"),
+            ("indifferent", 7000, "intermediate"),
+            # #52 评审：indifferently 不能借 differently 的 rank 3133
+            ("indifferently", 24432, "intermediate"),
+            ("indifferently", 24432, "advanced"),
+            ("impartially", 21833, "intermediate"),
+            ("impartially", 21833, "advanced"),
+            ("impartially", 21833, "expert"),
+            ("dismember", 19532, "intermediate"),
+            ("infusion", 9307, "intermediate"),
+            ("imposition", 7215, "intermediate"),
+            ("dissolution", 6684, "intermediate"),
+            ("reformer", 6701, "intermediate"),
+            ("repress", 13023, "advanced"),
+            ("refund", 10901, "advanced"),
+            # 词族形式：insure 在名单里，insurer 不能再拆成 in + surer 借 sure 的 rank
+            ("insurer", 6062, "intermediate"),
+            # #52 评审第二轮：这些常见词也必须按自身 rank 判定
+            ("refine", 6600, "basic"),
+            ("refine", 6600, "intermediate"),
+            ("refined", 6600, "basic"),
+            ("refining", 6600, "intermediate"),
+            ("incorporation", 9153, "intermediate"),
+            ("miscarriage", 11700, "advanced"),
+            ("inward", 7924, "basic"),
+            ("inward", 7924, "intermediate"),
+            ("inwards", 11274, "advanced"),
+            ("invocation", 15173, "advanced"),
+            ("impertinent", 21868, "expert"),
         )
         for word, own_rank, level in cases:
             with self.subTest(word=word, level=level):
                 self.assertEqual(self.lex.lookup([word])[word].rank, own_rank)
                 expected = own_rank > LEVELS[level]
                 self.assertEqual(self.is_hard(word, level), expected)
+
+    def test_listed_stem_family_covers_suffix_forms(self):
+        # e-drop 与直接后缀两条分支都要覆盖
+        from termwise.lexicon import _in_non_compositional_family
+
+        for word in ("insurer", "insured", "insuring", "insurance", "insures"):
+            self.assertTrue(_in_non_compositional_family(word), word)
+        for word in ("represses", "repression", "indifferently"):
+            self.assertTrue(_in_non_compositional_family(word), word)
+        for word in ("refined", "refining", "incorporations", "miscarriages",
+                     "inwards", "invocations", "impertinently"):
+            self.assertTrue(_in_non_compositional_family(word), word)
+        # 同形开头但后缀不在白名单 / 并非词族的词不能被误伤
+        for word in ("ins", "insuree", "refundable-not-a-word"):
+            self.assertFalse(_in_non_compositional_family(word), word)
 
 
 if __name__ == "__main__":
