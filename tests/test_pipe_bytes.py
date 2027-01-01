@@ -54,6 +54,12 @@ class PipeBytesTest(unittest.TestCase):
         self.assertNotIn(b"\xef\xbf\xbd", out)
         self.assertIn("短暂".encode("utf-8"), out)
 
+    def test_sgr0_inside_word_keeps_bytes_and_annotation(self):
+        data = b"\x1b[1mephe\x1b[m\x0fmeral\n"
+        output = self.pipe(data)
+        self.assertTrue(output.startswith(data), output)
+        self.assertIn("短暂".encode("utf-8"), output[len(data):])
+
     def test_file_arg_keeps_original_bytes_and_crlf(self):
         data = b"lat\xe9n caf\xe9 log line\r\nephemeral caf\xe9\n"
         out = self.run_file(data)

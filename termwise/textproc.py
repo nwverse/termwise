@@ -3,11 +3,14 @@
 import re
 from dataclasses import dataclass
 
-# CSI（颜色、光标）、OSC（标题、超链接、shell integration 标记）、其他两字节 ESC 序列
+# CSI（颜色、光标）、OSC（标题、超链接、shell integration 标记）、DCS/APC/PM/SOS 字符串（ESC P…、ESC _… 等），
+# 以及其他 ESC 序列：带中间字节的（ESC ( B）和两字节的（ESC c、ESC 7、ESC = 等）
 ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b[@-Z\\-_]"
+    r"|\x1b[PX^_][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[ -/]*[0-~]"
+    r"|[\x0e\x0f]"
 )
 
 # 整段跳过、不参与查词的片段。
